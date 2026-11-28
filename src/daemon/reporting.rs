@@ -93,7 +93,14 @@ fn stream_status(
         .unwrap_or(0.0);
     let gain_db = meter.map_or(0.0, |meter| meter.applied_gain_db);
     let reference_lufs = controllers.reference_lufs(control.domain(), control.stream_id());
-    let gain_clamped = gain_is_limited(controller_config, gain_db, reference_lufs);
+    let gain_reference_lufs = meter
+        .filter(|meter| control.domain() == SignalDomain::Playback && meter.source_uses_short_term)
+        .and_then(|meter| {
+            controllers
+                .playback_gain_reference_lufs(control.stream_id(), meter.source_loudness_lufs)
+        });
+    let control_reference = gain_reference_lufs.or(reference_lufs);
+    let gain_clamped = gain_is_limited(controller_config, gain_db, control_reference);
 
     StreamStatus {
         node_id,
@@ -116,7 +123,7 @@ fn stream_status(
             .map(|update| {
                 control_status(
                     update.decision,
-                    reference_lufs.map(|lufs| lufs + gain_db),
+                    control_reference.map(|lufs| lufs + gain_db),
                     controller_config,
                     gain_clamped,
                 )
@@ -126,6 +133,7 @@ fn stream_status(
         source_lufs: meter.map(|meter| meter.source_loudness_lufs),
         source_momentary_lufs: meter.and_then(|meter| meter.source_momentary_lufs),
         reference_lufs,
+        gain_reference_lufs,
         source_peak_dbtp: meter.and_then(|meter| meter.source_true_peak_dbtp),
         output_lufs: meter.and_then(|meter| meter.output_loudness_lufs),
         output_peak_dbtp: meter.and_then(|meter| meter.output_true_peak_dbtp),

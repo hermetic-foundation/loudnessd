@@ -202,6 +202,7 @@ fn meter_snapshots_are_sequenced() {
         Some(MeterSnapshot {
             sequence: 1,
             source_loudness_lufs: -18.5,
+            source_uses_short_term: true,
             source_momentary_lufs: Some(-17.5),
             source_true_peak_dbtp: Some(-4.0),
             output_loudness_lufs: Some(-13.2),
@@ -233,6 +234,7 @@ fn meter_snapshots_are_sequenced() {
         Some(MeterSnapshot {
             sequence: 2,
             source_loudness_lufs: -13.0,
+            source_uses_short_term: false,
             source_momentary_lufs: Some(-13.0),
             source_true_peak_dbtp: None,
             output_loudness_lufs: None,

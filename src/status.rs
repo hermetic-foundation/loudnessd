@@ -76,6 +76,9 @@ pub struct StreamStatus {
     pub source_momentary_lufs: Option<f32>,
     #[serde(default)]
     pub reference_lufs: Option<f32>,
+    /// Effective reference that sizes gain when playback has a short-term reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_reference_lufs: Option<f32>,
     pub source_peak_dbtp: Option<f32>,
     pub output_lufs: Option<f32>,
     pub output_peak_dbtp: Option<f32>,
@@ -276,6 +279,7 @@ mod tests {
                 source_lufs: Some(-20.0),
                 source_momentary_lufs: Some(-22.0),
                 reference_lufs: Some(-20.0),
+                gain_reference_lufs: Some(-21.0),
                 source_peak_dbtp: Some(-4.0),
                 output_lufs: Some(-13.1),
                 output_peak_dbtp: Some(-1.2),
@@ -325,6 +329,7 @@ mod tests {
         assert!((output_lufs - -13.1).abs() < 0.0001);
         assert_eq!(json["streams"][0]["limiter_max_db"], 1.5);
         assert_eq!(json["streams"][0]["reference_lufs"], -20.0);
+        assert_eq!(json["streams"][0]["gain_reference_lufs"], -21.0);
         assert_eq!(json["streams"][0]["source_momentary_lufs"], -22.0);
         assert_eq!(json["streams"][0]["requested_gain_db"], 7.0);
         assert_eq!(json["streams"][0]["fast_cut_hold_seconds"], 0.5);
@@ -339,6 +344,7 @@ mod tests {
             "audio_observation",
             "source_momentary_lufs",
             "reference_lufs",
+            "gain_reference_lufs",
             "requested_gain_db",
             "fast_cut_hold_seconds",
         ] {
@@ -349,6 +355,7 @@ mod tests {
         assert_eq!(decoded.streams[0].filter_node_serial, None);
         assert_eq!(decoded.streams[0].audio_observation, None);
         assert_eq!(decoded.streams[0].reference_lufs, None);
+        assert_eq!(decoded.streams[0].gain_reference_lufs, None);
         assert_eq!(decoded.streams[0].source_momentary_lufs, None);
         assert_eq!(decoded.streams[0].fast_cut_hold_seconds, 0.0);
     }

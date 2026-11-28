@@ -103,7 +103,7 @@ impl StreamControl {
             self.last_fast_cut_sequence = snapshot.fast_cut_sequence;
         }
 
-        let decision = controllers.observe(
+        let decision = controllers.observe_with_short_term(
             self.domain,
             &self.application_id,
             &self.stream_id,
@@ -111,6 +111,9 @@ impl StreamControl {
                 lufs: snapshot.source_momentary_lufs.unwrap_or(f32::NEG_INFINITY),
                 elapsed_seconds: observed_seconds,
             },
+            snapshot
+                .source_uses_short_term
+                .then_some(snapshot.source_loudness_lufs),
         );
         endpoint.set_target_gain_db(decision.target_gain_db())?;
         self.last_sequence = Some(snapshot.sequence);
@@ -151,6 +154,7 @@ mod tests {
         MeterSnapshot {
             sequence,
             source_loudness_lufs,
+            source_uses_short_term: false,
             source_momentary_lufs: Some(source_loudness_lufs),
             source_true_peak_dbtp: Some(-3.0),
             output_loudness_lufs: Some(-13.0),
@@ -161,6 +165,114 @@ mod tests {
             fast_cut_hold_seconds: 0.0,
             fast_cut_sequence: 0,
         }
+    }
+
+    #[test]
+    fn playback_releases_excess_attenuation_to_the_sustained_overshoot() {
+        let endpoint = FakeEndpoint::default();
+        let mut controllers = ControllerBank::defaults();
+        let mut control = StreamControl::new(SignalDomain::Playback, "browser", "stream");
+
+        for sequence in 1..=60 {
+            endpoint.snapshot.set(Some(MeterSnapshot {
+                source_uses_short_term: true,
+                ..snapshot(sequence, -12.34)
+            }));
+            control.update(&endpoint, &mut controllers, 0.1).unwrap();
+        }
+        for sequence in 61..=120 {
+            endpoint.snapshot.set(Some(MeterSnapshot {
+                applied_gain_db: -4.49,
+                fast_cut_sequence: 1,
+                source_uses_short_term: true,
+                ..snapshot(sequence, -15.92)
+            }));
+            control.update(&endpoint, &mut controllers, 0.1).unwrap();
+        }
+
+        assert_eq!(
+            controllers.reference_lufs(SignalDomain::Playback, "stream"),
+            Some(-12.34),
+        );
+        let requested = endpoint.target_gain_db.get();
+        assert!(
+            (requested - (-0.08)).abs() < 0.02,
+            "a -15.92 LUFS passage needs only -0.08 dB, but received {requested:.3} dB"
+        );
+    }
+
+    #[test]
+    fn playback_does_not_boost_a_quiet_gap_after_a_loud_passage() {
+        let mut controllers = ControllerBank::defaults();
+        let mut observe = |lufs| {
+            controllers
+                .observe_with_short_term(
+                    SignalDomain::Playback,
+                    "player",
+                    "stream",
+                    Observation {
+                        lufs,
+                        elapsed_seconds: 0.1,
+                    },
+                    Some(lufs),
+                )
+                .target_gain_db()
+        };
+        for _ in 0..60 {
+            assert!((observe(-12.0) + 4.0).abs() < 0.001);
+        }
+        for _ in 0..50 {
+            assert!(observe(-28.0) <= 0.0);
+        }
+        assert_eq!(observe(-28.0), 0.0);
+        for _ in 0..300 {
+            observe(-28.0);
+        }
+        assert!(observe(-28.0) > 0.0);
+    }
+
+    #[test]
+    fn playback_trims_a_boost_when_the_passage_leaves_less_headroom() {
+        let mut controllers = ControllerBank::defaults();
+        for _ in 0..300 {
+            controllers.observe_with_short_term(
+                SignalDomain::Playback,
+                "player",
+                "stream",
+                Observation {
+                    lufs: -30.0,
+                    elapsed_seconds: 0.1,
+                },
+                Some(-30.0),
+            );
+        }
+        let request = controllers.observe_with_short_term(
+            SignalDomain::Playback,
+            "player",
+            "stream",
+            Observation {
+                lufs: -17.0,
+                elapsed_seconds: 0.1,
+            },
+            Some(-17.0),
+        );
+        assert_eq!(request.target_gain_db(), 1.0);
+    }
+
+    #[test]
+    fn capture_keeps_using_history_with_a_short_term_reading() {
+        let mut controllers = ControllerBank::defaults();
+        let request = controllers.observe_with_short_term(
+            SignalDomain::Capture,
+            "recorder",
+            "stream",
+            Observation {
+                lufs: -12.0,
+                elapsed_seconds: 0.1,
+            },
+            Some(-17.9),
+        );
+        assert_eq!(request.target_gain_db(), -6.0);
     }
 
     #[test]

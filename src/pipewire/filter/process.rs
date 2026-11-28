@@ -10,12 +10,12 @@ use ::pipewire::sys;
 use ebur128_stream::Channel;
 
 use super::{MeterSnapshot, PortDirection};
-use crate::normalization::ControllerConfig;
 use crate::normalization::dsp::{
     fast_cut::{FastCut, FastCutConfig},
     gain::{GainStage, TruePeakLimiter},
     meter::{LoudnessMeter, MeterReading},
 };
+use crate::normalization::{ControllerConfig, SignalDomain};
 use crate::status::{AudioObservation, AudioState};
 
 const MAX_METER_CHANNELS: usize = 64;
@@ -138,9 +138,10 @@ impl FilterCallbackData {
     pub(super) fn configure_dynamics(
         &mut self,
         config: ControllerConfig,
+        domain: Option<SignalDomain>,
     ) -> Result<(), &'static str> {
         let config = config.validate()?;
-        self.dynamics = Some(FastCut::new(FastCutConfig {
+        let dynamics = FastCut::new(FastCutConfig {
             target_lufs: config.target_lufs,
             silence_gate_lufs: config.silence_gate_lufs,
             deadband_lu: config.deadband_lu,
@@ -148,7 +149,11 @@ impl FilterCallbackData {
             maximum_cut_db: config.maximum_cut_db,
             boost_rate_db_per_second: config.boost_rate_db_per_second,
             hold_seconds: config.fast_cut_hold_seconds,
-        })?);
+        })?;
+        self.dynamics = Some(match domain {
+            Some(SignalDomain::Playback) => dynamics.with_playback_attenuation_release(),
+            _ => dynamics,
+        });
         Ok(())
     }
 
@@ -283,6 +288,7 @@ impl CycleBuffers {
 pub(super) struct PublishedMetrics {
     version: AtomicU64,
     source_loudness_bits: AtomicU32,
+    source_uses_short_term: AtomicBool,
     source_momentary_bits: AtomicU32,
     source_true_peak_bits: AtomicU32,
     output_loudness_bits: AtomicU32,
@@ -300,6 +306,8 @@ impl PublishedMetrics {
         debug_assert_eq!(version % 2, 0, "the process callback is a single writer");
         self.source_loudness_bits
             .store(metrics.source.loudness_lufs.to_bits(), Ordering::Relaxed);
+        self.source_uses_short_term
+            .store(metrics.source.using_short_term, Ordering::Relaxed);
         self.source_momentary_bits.store(
             option_f32_bits(metrics.source.momentary_lufs),
             Ordering::Relaxed,
@@ -343,6 +351,7 @@ impl PublishedMetrics {
             }
             let source_loudness_lufs =
                 f32::from_bits(self.source_loudness_bits.load(Ordering::Relaxed));
+            let source_uses_short_term = self.source_uses_short_term.load(Ordering::Relaxed);
             let source_momentary_lufs =
                 option_f32_from_bits(self.source_momentary_bits.load(Ordering::Relaxed));
             let source_true_peak_dbtp =
@@ -364,6 +373,7 @@ impl PublishedMetrics {
                 return Some(MeterSnapshot {
                     sequence: before / 2,
                     source_loudness_lufs,
+                    source_uses_short_term,
                     source_momentary_lufs,
                     source_true_peak_dbtp,
                     output_loudness_lufs,
@@ -920,7 +930,7 @@ mod tests {
         const FRAMES: usize = 480;
         let mut data = callback_data_with_stereo_ports();
         data.enable_meter(48_000).unwrap();
-        data.configure_dynamics(ControllerConfig::default())
+        data.configure_dynamics(ControllerConfig::default(), None)
             .unwrap();
         // Deliberately never update the main controller's stale boost request.
         data.set_target_gain_db(6.0).unwrap();
@@ -987,7 +997,7 @@ mod tests {
         for gain in [1.0, 0.0, 0.125, 8.0] {
             let mut data = callback_data_with_stereo_ports();
             data.enable_meter(48_000).unwrap();
-            data.configure_dynamics(ControllerConfig::default())
+            data.configure_dynamics(ControllerConfig::default(), None)
                 .unwrap();
             data.set_user_gain(gain);
             let mut input = [0.0_f32; FRAMES];
@@ -1073,7 +1083,7 @@ mod tests {
     fn replacement_filter_starts_with_its_inherited_attenuation_before_any_meter_reading() {
         let mut data = callback_data_with_stereo_ports();
         data.enable_meter(48_000).unwrap();
-        data.configure_dynamics(ControllerConfig::default())
+        data.configure_dynamics(ControllerConfig::default(), None)
             .unwrap();
         data.restore_dynamics(-12.0, 0.5, 42).unwrap();
         assert_eq!(data.target_gain_db(), -12.0);

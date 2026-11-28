@@ -13,7 +13,7 @@ use ::pipewire::{core::CoreRc, loop_::Loop, properties::properties, sys};
 
 mod process;
 
-use crate::normalization::ControllerConfig;
+use crate::normalization::{ControllerConfig, SignalDomain};
 use crate::status::AudioObservation;
 use process::FilterCallbackData;
 
@@ -50,6 +50,8 @@ pub struct PortDescriptor {
 pub struct MeterSnapshot {
     pub sequence: u64,
     pub source_loudness_lufs: f32,
+    /// Whether source loudness covers a full short-term window.
+    pub source_uses_short_term: bool,
     pub source_momentary_lufs: Option<f32>,
     pub source_true_peak_dbtp: Option<f32>,
     /// Normalized output after limiting, before the independent user volume.
@@ -318,7 +320,15 @@ impl UnconnectedFilter {
     }
 
     pub fn configure_dynamics(&mut self, config: ControllerConfig) -> Result<(), &'static str> {
-        self.callback_data.configure_dynamics(config)
+        self.callback_data.configure_dynamics(config, None)
+    }
+
+    pub(crate) fn configure_stream_dynamics(
+        &mut self,
+        config: ControllerConfig,
+        domain: SignalDomain,
+    ) -> Result<(), &'static str> {
+        self.callback_data.configure_dynamics(config, Some(domain))
     }
 
     pub fn restore_dynamics(

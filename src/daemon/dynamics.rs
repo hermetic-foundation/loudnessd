@@ -108,6 +108,7 @@ mod tests {
             MeterSnapshot {
                 sequence: 10,
                 source_loudness_lufs: -4.0,
+                source_uses_short_term: false,
                 source_momentary_lufs: Some(-4.0),
                 source_true_peak_dbtp: None,
                 output_loudness_lufs: Some(-16.0),

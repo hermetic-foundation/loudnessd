@@ -317,6 +317,17 @@ impl ControllerBank {
         stream_id: &str,
         observation: Observation,
     ) -> Decision {
+        self.observe_with_short_term(domain, application_id, stream_id, observation, None)
+    }
+
+    pub(crate) fn observe_with_short_term(
+        &mut self,
+        domain: SignalDomain,
+        application_id: &str,
+        stream_id: &str,
+        observation: Observation,
+        short_term_lufs: Option<f32>,
+    ) -> Decision {
         let policy = self
             .policies
             .get(application_id)
@@ -326,7 +337,10 @@ impl ControllerBank {
             return Decision::Bypass;
         }
         match domain {
-            SignalDomain::Playback => self.playback.observe(stream_id, observation),
+            SignalDomain::Playback => {
+                self.playback
+                    .observe_with_short_term(stream_id, observation, short_term_lufs)
+            }
             SignalDomain::Capture => self.capture.observe(stream_id, observation),
         }
     }
@@ -377,6 +391,21 @@ impl ControllerBank {
             SignalDomain::Playback => self.playback.reference_lufs(stream_id),
             SignalDomain::Capture => self.capture.reference_lufs(stream_id),
         }
+    }
+
+    pub(crate) fn playback_gain_reference_lufs(
+        &self,
+        stream_id: &str,
+        short_term_lufs: f32,
+    ) -> Option<f32> {
+        let config = self.playback.config();
+        let short_term = audible_short_term(config, Some(short_term_lufs))?;
+        let history = self.playback.reference_lufs(stream_id)?;
+        Some(playback_gain_reference(
+            config.target_lufs,
+            history,
+            short_term,
+        ))
     }
 
     /// Age only an existing stream's history, without changing gain or last
@@ -437,6 +466,18 @@ impl ControllerBank {
     }
 }
 
+fn playback_gain_reference(target: f32, history: f32, short_term: f32) -> f32 {
+    if short_term >= target {
+        short_term
+    } else {
+        history.max(short_term).min(target)
+    }
+}
+
+fn audible_short_term(config: ControllerConfig, reading: Option<f32>) -> Option<f32> {
+    reading.filter(|lufs| lufs.is_finite() && *lufs >= config.silence_gate_lufs)
+}
+
 impl Controller {
     pub fn new(config: ControllerConfig) -> Result<Self, &'static str> {
         Ok(Self {
@@ -446,6 +487,15 @@ impl Controller {
     }
 
     pub fn observe(&mut self, stream_id: &str, observation: Observation) -> Decision {
+        self.observe_with_short_term(stream_id, observation, None)
+    }
+
+    fn observe_with_short_term(
+        &mut self,
+        stream_id: &str,
+        observation: Observation,
+        short_term_lufs: Option<f32>,
+    ) -> Decision {
         let config = self.config;
         let stream = self
             .streams
@@ -475,16 +525,25 @@ impl Controller {
             .percentile(config.history_percentile)
             .expect("a valid observation supplies history");
 
-        let error_db =
-            f64::from(config.target_lufs) - f64::from(reference) - f64::from(state.gain_db);
-        let desired_gain_db = (f64::from(config.target_lufs) - f64::from(reference)).clamp(
+        let short_term = audible_short_term(config, short_term_lufs);
+        let gain_reference = short_term.map_or(reference, |source| {
+            playback_gain_reference(config.target_lufs, reference, source)
+        });
+        let unconstrained_gain_db = f64::from(config.target_lufs) - f64::from(gain_reference);
+        let error_db = unconstrained_gain_db - f64::from(state.gain_db);
+        let desired_gain_db = unconstrained_gain_db.clamp(
             -f64::from(config.maximum_cut_db),
             f64::from(config.maximum_boost_db),
         );
         let previous_db = state.gain_db;
         let gain_delta_db = desired_gain_db - f64::from(previous_db);
         let outside_limits = previous_db > config.maximum_boost_db;
-        if (error_db.abs() <= f64::from(config.deadband_lu) && !outside_limits)
+        // The historical deadband must not retain an excess cut or permit
+        // a boost to exceed the current passage's headroom.
+        let exact_correction = short_term.is_some_and(|source| {
+            desired_gain_db <= 0.0 || previous_db < 0.0 || source + previous_db > config.target_lufs
+        });
+        if (!exact_correction && error_db.abs() <= f64::from(config.deadband_lu) && !outside_limits)
             || gain_delta_db == 0.0
         {
             return Decision::Hold {
@@ -498,8 +557,19 @@ impl Controller {
                 .map(|rate| desired_gain_db.max(f64::from(previous_db) - f64::from(rate) * elapsed))
                 .unwrap_or(desired_gain_db)
         } else {
-            desired_gain_db
-                .min(f64::from(previous_db) + f64::from(config.boost_rate_db_per_second) * elapsed)
+            let boost_rate = f64::from(config.boost_rate_db_per_second);
+            let release_rate = if short_term.is_some() {
+                super::dsp::fast_cut::PLAYBACK_ATTENUATION_RELEASE_DB_PER_SECOND
+            } else {
+                boost_rate
+            };
+            super::dsp::fast_cut::slew_gain_upward(
+                f64::from(previous_db),
+                desired_gain_db,
+                elapsed,
+                release_rate,
+                boost_rate,
+            )
         };
         // Do not clamp an adopted, deeper audio-path cut upward to the normal
         // cut ceiling: it must recover slowly. The audio path owns the cut hold.

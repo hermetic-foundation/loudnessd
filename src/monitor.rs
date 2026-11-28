@@ -219,7 +219,8 @@ impl SoakAccumulator {
                 self.report.converging_observations += 1;
             }
             let normalized_reference = stream
-                .reference_lufs
+                .gain_reference_lufs
+                .or(stream.reference_lufs)
                 .map(|lufs| lufs + stream.gain_db)
                 .or(stream.output_lufs);
             if eligible && let Some(output_lufs) = normalized_reference {
@@ -345,6 +346,7 @@ mod tests {
                 source_lufs: Some(-20.0),
                 source_momentary_lufs: None,
                 reference_lufs: None,
+                gain_reference_lufs: None,
                 source_peak_dbtp: Some(-4.0),
                 output_lufs: Some(output_lufs),
                 output_peak_dbtp: Some(-1.0),
@@ -415,6 +417,21 @@ mod tests {
         accumulator.observe(&observation);
         let report = accumulator.finish(Duration::from_secs(1));
         assert_eq!(report.convergence_passing_observations, 1);
+        assert_eq!(report.convergence_ratio, Some(1.0));
+    }
+
+    #[test]
+    fn scores_playback_against_its_effective_gain_reference_not_its_p90() {
+        let mut observation = status(1, -16.0);
+        let stream = &mut observation.streams[0];
+        stream.target_lufs = -16.0;
+        stream.source_lufs = Some(-15.92);
+        stream.reference_lufs = Some(-12.34);
+        stream.gain_reference_lufs = Some(-15.92);
+        stream.gain_db = -0.08;
+        let mut accumulator = SoakAccumulator::default();
+        accumulator.observe(&observation);
+        let report = accumulator.finish(Duration::from_secs(1));
         assert_eq!(report.convergence_ratio, Some(1.0));
     }
 

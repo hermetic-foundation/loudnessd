@@ -7,6 +7,41 @@
 // Ignore meter/rounding noise when deciding whether a new cut earns a hold.
 const CUT_EPSILON_DB: f32 = 0.0001;
 
+pub(crate) const PLAYBACK_ATTENUATION_RELEASE_DB_PER_SECOND: f64 = 1.0;
+
+/// Bounds an upward move, spending time below unity at the attenuation rate
+/// and any remaining time at the boost rate. Inputs must be finite, with
+/// non-negative elapsed time and rates. A lower target leaves gain unchanged.
+pub(crate) fn slew_gain_upward(
+    current_gain_db: f64,
+    target_gain_db: f64,
+    elapsed_seconds: f64,
+    attenuation_release_db_per_second: f64,
+    boost_rate_db_per_second: f64,
+) -> f64 {
+    if target_gain_db <= current_gain_db || elapsed_seconds <= 0.0 {
+        return current_gain_db;
+    }
+
+    let mut gain_db = current_gain_db;
+    let mut remaining_seconds = elapsed_seconds;
+    if gain_db < 0.0 {
+        if attenuation_release_db_per_second == 0.0 {
+            return gain_db;
+        }
+        let attenuation_target_db = target_gain_db.min(0.0);
+        let release_seconds = (attenuation_target_db - gain_db) / attenuation_release_db_per_second;
+        if remaining_seconds <= release_seconds {
+            return (gain_db + attenuation_release_db_per_second * remaining_seconds)
+                .min(attenuation_target_db);
+        }
+        gain_db = attenuation_target_db;
+        remaining_seconds -= release_seconds;
+    }
+
+    (gain_db + boost_rate_db_per_second * remaining_seconds).min(target_gain_db)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FastCutConfig {
     pub target_lufs: f32,
@@ -25,6 +60,7 @@ pub struct FastCutConfig {
 #[derive(Debug)]
 pub struct FastCut {
     config: FastCutConfig,
+    playback_attenuation_release: bool,
     // Wider accumulators avoid per-buffer rounding stalls and timer drift.
     gain_db: f64,
     held_ceiling_db: Option<f64>,
@@ -59,11 +95,19 @@ impl FastCut {
         }
         Ok(Self {
             config,
+            playback_attenuation_release: false,
             gain_db: 0.0,
             held_ceiling_db: None,
             remaining_hold_seconds: 0.0,
             reduction_sequence: 0,
         })
+    }
+
+    /// Enables faster below-unity recovery when audible momentary LUFS exists.
+    /// Capture and missing or rejected readings retain the configured rate.
+    pub(crate) fn with_playback_attenuation_release(mut self) -> Self {
+        self.playback_attenuation_release = true;
+        self
     }
 
     /// Returns the actual gain, applying requested reductions immediately.
@@ -106,6 +150,12 @@ impl FastCut {
 
         let source_lufs =
             source_lufs.filter(|lufs| lufs.is_finite() && *lufs >= self.config.silence_gate_lufs);
+        let attenuation_release_db_per_second =
+            if self.playback_attenuation_release && source_lufs.is_some() {
+                PLAYBACK_ATTENUATION_RELEASE_DB_PER_SECOND
+            } else {
+                f64::from(self.config.boost_rate_db_per_second)
+            };
         let source_ceiling_db = source_lufs.map(|lufs| {
             (f64::from(self.config.target_lufs) - f64::from(lufs))
                 .clamp(minimum_gain_db, maximum_gain_db)
@@ -128,9 +178,17 @@ impl FastCut {
             requested_gain_db.min(ceiling_db.max(self.gain_db))
         });
         if let Some(ceiling_db) = previous_ceiling_db {
-            self.recover_toward(recovery_target_db.min(ceiling_db), held_seconds);
+            self.recover_toward(
+                recovery_target_db.min(ceiling_db),
+                held_seconds,
+                attenuation_release_db_per_second,
+            );
         }
-        self.recover_toward(recovery_target_db, elapsed_seconds - held_seconds);
+        self.recover_toward(
+            recovery_target_db,
+            elapsed_seconds - held_seconds,
+            attenuation_release_db_per_second,
+        );
         self.gain_db()
     }
 
@@ -178,9 +236,19 @@ impl FastCut {
         self.reduction_sequence
     }
 
-    fn recover_toward(&mut self, target_gain_db: f64, elapsed_seconds: f64) {
-        let maximum_step = f64::from(self.config.boost_rate_db_per_second) * elapsed_seconds;
-        self.gain_db += (target_gain_db - self.gain_db).max(0.0).min(maximum_step);
+    fn recover_toward(
+        &mut self,
+        target_gain_db: f64,
+        elapsed_seconds: f64,
+        attenuation_release_db_per_second: f64,
+    ) {
+        self.gain_db = slew_gain_upward(
+            self.gain_db,
+            target_gain_db,
+            elapsed_seconds,
+            attenuation_release_db_per_second,
+            f64::from(self.config.boost_rate_db_per_second),
+        );
     }
 }
 
@@ -209,6 +277,143 @@ mod tests {
             (actual - expected).abs() < 0.00001,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn shared_upward_slew_bounds_release_boost_and_zero_rate_moves() {
+        let cases = [
+            (-4.0, -2.0, 1.0, 1.0, 0.2, -3.0),
+            (-4.0, -2.0, 10.0, 1.0, 0.2, -2.0),
+            (-0.5, 6.0, 1.0, 1.0, 0.2, 0.1),
+            (-0.5, 6.0, 0.75, 1.0, 3.0, 0.75),
+            (0.0, 6.0, 1.0, 1.0, 0.2, 0.2),
+            (0.5, 6.0, 1.0, 1.0, 0.2, 0.7),
+            (5.9, 6.0, 10.0, 1.0, 0.2, 6.0),
+            (-1.0, -2.0, 1.0, 1.0, 0.2, -1.0),
+            (-1.0, 6.0, 0.0, 1.0, 0.2, -1.0),
+            (-1.0, 6.0, 10.0, 0.0, 0.2, -1.0),
+            (-1.0, 6.0, 2.0, 1.0, 0.0, 0.0),
+            (1.0, 6.0, 10.0, 1.0, 0.0, 1.0),
+        ];
+        for (current, target, elapsed, release_rate, boost_rate, expected) in cases {
+            let actual = slew_gain_upward(current, target, elapsed, release_rate, boost_rate);
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "expected {expected}, got {actual} for {current} -> {target} over {elapsed}s"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_release_holds_for_exactly_one_second() {
+        let mut fast_cut = envelope().with_playback_attenuation_release();
+        assert_eq!(fast_cut.process(6.0, Some(-4.0), 0.0), -12.0);
+        for remaining in [0.75, 0.5, 0.25, 0.0] {
+            assert_eq!(fast_cut.process(6.0, Some(-40.0), 0.25), -12.0);
+            assert_eq!(fast_cut.remaining_hold_seconds(), remaining);
+        }
+        assert_close(fast_cut.process(6.0, Some(-40.0), 0.1), -11.9);
+        assert_eq!(fast_cut.reduction_sequence(), 1);
+    }
+
+    #[test]
+    fn playback_release_uses_only_time_after_hold_and_below_unity() {
+        let mut fast_cut = envelope().with_playback_attenuation_release();
+        fast_cut.restore(-0.5, 0.5, 42).unwrap();
+        assert_close(fast_cut.process(6.0, Some(-40.0), 1.5), 0.1);
+        assert_eq!(fast_cut.remaining_hold_seconds(), 0.0);
+        assert_eq!(fast_cut.reduction_sequence(), 42);
+    }
+
+    #[test]
+    fn playback_release_reaches_a_near_target_ceiling_without_overshooting() {
+        let mut fast_cut = envelope().with_playback_attenuation_release();
+        fast_cut.process(-4.49, None, 0.0);
+        assert_close(fast_cut.process(0.0, Some(-15.92), 1.0), -3.49);
+        assert_close(fast_cut.process(0.0, Some(-15.92), 10.0), -0.08);
+        assert_close(fast_cut.process(6.0, Some(-15.92), 100.0), -0.08);
+        assert_eq!(fast_cut.reduction_sequence(), 0);
+    }
+
+    #[test]
+    fn playback_release_crosses_unity_equally_for_whole_or_split_buffers() {
+        let mut whole = envelope().with_playback_attenuation_release();
+        let mut chunks = envelope().with_playback_attenuation_release();
+        whole.restore(-0.5, 0.0, 0).unwrap();
+        chunks.restore(-0.5, 0.0, 0).unwrap();
+        assert_close(whole.process(6.0, Some(-40.0), 1.0), 0.1);
+        for _ in 0..4 {
+            chunks.process(6.0, Some(-40.0), 0.25);
+        }
+        assert_close(chunks.gain_db(), whole.gain_db());
+    }
+
+    #[test]
+    fn playback_release_keeps_the_configured_positive_boost_rate() {
+        for rate in [0.0, 0.2, 3.0] {
+            let mut settings = config();
+            settings.boost_rate_db_per_second = rate;
+            let mut fast_cut = FastCut::new(settings)
+                .unwrap()
+                .with_playback_attenuation_release();
+            assert_close(fast_cut.process(6.0, Some(-40.0), 1.0), rate);
+            fast_cut.restore(-0.5, 0.0, 0).unwrap();
+            assert_close(fast_cut.process(6.0, Some(-40.0), 1.0), rate * 0.5);
+        }
+    }
+
+    #[test]
+    fn capture_and_rejected_playback_readings_keep_the_legacy_rate() {
+        for rate in [0.0, 0.2, 3.0] {
+            let mut settings = config();
+            settings.boost_rate_db_per_second = rate;
+            let mut capture = FastCut::new(settings).unwrap();
+            capture.restore(-12.0, 0.0, 0).unwrap();
+            assert_close(capture.process(6.0, Some(-40.0), 0.5), -12.0 + rate * 0.5);
+
+            for source in [
+                None,
+                Some(-51.0),
+                Some(f32::NAN),
+                Some(f32::INFINITY),
+                Some(f32::NEG_INFINITY),
+            ] {
+                let mut playback = FastCut::new(settings)
+                    .unwrap()
+                    .with_playback_attenuation_release();
+                playback.restore(-12.0, 0.0, 0).unwrap();
+                assert_close(playback.process(6.0, source, 0.5), -12.0 + rate * 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn playback_release_preserves_the_momentary_anti_rebound_ceiling() {
+        let mut fast_cut = envelope().with_playback_attenuation_release();
+        fast_cut.process(6.0, Some(-4.0), 0.0);
+        for _ in 0..200 {
+            assert_eq!(fast_cut.process(6.0, Some(-4.0), 0.01), -12.0);
+        }
+        assert_eq!(fast_cut.remaining_hold_seconds(), 0.0);
+        assert_eq!(fast_cut.reduction_sequence(), 1);
+        assert_eq!(fast_cut.process(6.0, Some(-8.0), 10.0), -8.0);
+        assert_eq!(fast_cut.process(6.0, Some(-8.0), 10.0), -8.0);
+        assert_eq!(fast_cut.reduction_sequence(), 1);
+    }
+
+    #[test]
+    fn playback_release_preserves_deadband_and_invalid_elapsed_behavior() {
+        let mut fast_cut = envelope().with_playback_attenuation_release();
+        assert_eq!(fast_cut.process(0.0, Some(-15.25), 0.1), 0.0);
+        assert_close(fast_cut.process(0.0, Some(-15.24), 0.1), -0.76);
+        assert_eq!(fast_cut.reduction_sequence(), 1);
+        for elapsed in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_close(fast_cut.process(6.0, Some(-40.0), elapsed), -0.76);
+            assert_eq!(fast_cut.remaining_hold_seconds(), 1.0);
+        }
+        fast_cut.reset();
+        fast_cut.restore(-2.0, 0.0, 0).unwrap();
+        assert_eq!(fast_cut.process(0.0, Some(-40.0), 1.0), -1.0);
     }
 
     #[test]

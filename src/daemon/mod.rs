@@ -481,7 +481,7 @@ impl Daemon {
             filter.add_mono_port(PortDirection::Output, format!("output_{channel}"), channel)?;
         }
         filter.enable_meter(PIPEWIRE_SAMPLE_RATE)?;
-        filter.configure_dynamics(self.controllers.config(stream.domain))?;
+        filter.configure_stream_dynamics(self.controllers.config(stream.domain), stream.domain)?;
         if let Some(checkpoint) = self.retained_dynamics.get(&stream.node_id) {
             filter.restore_dynamics(
                 checkpoint.gain_db,

@@ -22,7 +22,7 @@ The design separates three decisions:
 | --- | --- | --- | --- |
 | True-peak limiter | Oversampled post-gain waveform peaks | Prevent digital clipping | Audio path, fixed 10 ms lookahead |
 | Fast cut | Current pre-gain 400 ms momentary loudness plus applied gain | Reduce immediately when above target and deadband; hold the cut's ceiling | Audio path, 1-second hold by default |
-| History controller | P90 of recent pre-gain momentary loudness observations | Set the baseline gain; immediate cuts and slow upward recovery | 30-second history, 100 ms control cadence by default |
+| Baseline controller | Pre-gain momentary P90 and, for playback, full 3-second input loudness | Size cuts and bound boosts | 30-second history, 100 ms control cadence by default |
 
 "Immediate" means no downward slew after a usable measurement requests a cut.
 The fast cut still depends on the momentary meter's measurement window; it
@@ -41,7 +41,8 @@ not guarantee hearing-safe listening levels.
 | Deadband | 0.75 LU | 1 LU |
 | Maximum automatic boost | +6 dB | +6 dB |
 | Maximum cut magnitude | 24 dB | 18 dB |
-| Maximum upward recovery | 0.2 dB/s | 0.2 dB/s |
+| Upward rate for positive boost | 0.2 dB/s | 0.2 dB/s |
+| Release rate below 0 dB | 1 dB/s with qualified input | 0.2 dB/s |
 | Main-controller downward slew | None | None |
 | History duration | 30 seconds | 30 seconds |
 | History percentile | 90 | 90 |
@@ -58,8 +59,8 @@ The history stores loudness values and their observed durations, not raw audio.
 The momentary readings are overlapping 400 ms measurements, normally sampled
 by the main controller every 100 ms. This is one shared long-term history per
 stream, not separate 30-second histories for upward and downward decisions.
-The ordinary 3-second source/output meters remain available for reporting;
-they do not provide a second reduction-control window.
+Playback uses the existing 3-second input meter to size sustained cuts.
+The output meter remains independent of the gain calculation.
 
 Startup uses the valid observations available so far; there is no mandatory
 30-second warmup. Reported short-term source/output LUFS fall back to the
@@ -90,18 +91,25 @@ history allocation happen on the control thread, not the real-time callback.
 
 ## Gain calculation
 
-For an accepted history reference, the main controller computes:
+Once playback has a full, audible 3-second reading, it uses that reading to
+size a cut. For quieter input, it uses the more conservative boost allowed
+by the 3-second reading and P90. If P90 is already above target, playback
+allows no positive boost, but does not carry that historical cut into the
+quiet passage. Before a full reading is available, playback uses P90.
+Capture always uses P90.
+
+The main controller computes:
 
 ```text
-desired_gain_db = clamp(target_lufs - reference_lufs,
+desired_gain_db = clamp(target_lufs - gain_reference_lufs,
                         -maximum_cut_db, maximum_boost_db)
 ```
 
-Within the configured deadband it holds gain. Otherwise, a required downward
-change reaches the requested target without a ramp by default. An upward change
-is bounded by `boost_rate_db_per_second * observed_seconds`. An explicitly
-configured legacy `cut_rate_db_per_second` can still limit main-controller cuts;
-omitting it selects the default immediate behavior.
+The deadband still holds small adjustments to positive boost. It does not
+block a sustained playback cut, retain excess attenuation, or allow an
+existing boost to exceed the current passage's headroom. A required downward
+change reaches the requested target without a ramp by default. An explicitly
+configured `cut_rate_db_per_second` can still limit main-controller cuts.
 
 The fast-cut envelope evaluates the current source reading with the gain
 already applied. It can lower gain but never generates an upward request.
@@ -139,16 +147,18 @@ restores connectivity, not a persisted gain envelope.
 
 ## Worked recovery timelines
 
-Upward recovery is continuous rather than a discrete jump every five seconds.
-At the default 100 ms cadence, the maximum requested increase is 0.02 dB per
-observation. The audio-path envelope enforces the same rate between updates.
+Upward recovery is continuous. With qualified playback input, up to
+1 dB/s releases attenuation below 0 dB. At 0 dB the remaining time is spent
+at `boost_rate_db_per_second`. Capture uses the configured boost rate even
+below 0 dB. The audio-path envelope bounds recovery between updates and
+still enforces the fast-cut hold and momentary ceiling.
 
-| Starting gain | Destination | Minimum recovery once permitted |
-| --- | --- | --- |
-| 0 dB | +6 dB | 30 seconds |
-| -6 dB | 0 dB | 30 seconds |
-| -6 dB | +6 dB | 60 seconds |
-| -12 dB | +6 dB | 90 seconds |
+| Starting gain | Destination | Playback | Capture |
+| --- | --- | --- | --- |
+| 0 dB | +6 dB | 30 seconds | 30 seconds |
+| -6 dB | 0 dB | 6 seconds | 30 seconds |
+| -6 dB | +6 dB | 36 seconds | 60 seconds |
+| -12 dB | +6 dB | 42 seconds | 90 seconds |
 
 The one-second hold and any continuing history/source constraint can add time.
 The deadband can stop recovery before an exact target is reached. There is no
@@ -157,9 +167,9 @@ fixed extra 30-second timer applied after every event.
 Consider a populated 30-second history containing quiet audio followed by a
 brief loud burst. The fast cut can attenuate the burst even if P90 remains
 quiet. The cut's ceiling holds for one second, then gain can recover only
-slowly. A longer loud passage can also raise P90, keeping the baseline low
-after the passage ends. Whether that reference remains influential for all
-30 seconds depends on its rank and duration; P90 is not a maximum-value hold.
+at the permitted rate. A longer loud passage can raise P90, keeping positive
+boost off after the passage ends. On playback, the 3-second input determines
+how much sustained attenuation remains. P90 is not a maximum-value hold.
 A new stronger event can interrupt recovery and cut immediately again.
 
 ## Ownership and observability
@@ -178,14 +188,16 @@ A new stronger event can interrupt recovery and cut immediately again.
 Use `loudnessd msg status-json` to distinguish the following:
 
 - `source_momentary_lufs`: current 400 ms pre-gain measurement;
-- `reference_lufs`: history percentile used by the main controller;
+- `reference_lufs`: history percentile;
+- `gain_reference_lufs`: playback's effective gain reference when a full
+  audible 3-second input reading is available;
 - `requested_gain_db`: main-controller request;
 - `gain_db`: actual gain applied by the audio-path envelope;
 - `fast_cut_hold_seconds`: remaining fast-cut hold;
 - `limiter_db`: current peak-limiter reduction, separate from normalization gain.
 
 Raw 3-second `source_lufs` and `output_lufs` remain visible. Monitor convergence
-uses the percentile reference plus actual gain when available, rather than
+uses the effective gain reference when available or the percentile otherwise, rather than
 requiring every intentionally quiet passage to reach the target. This is a
 controller metric, not proof that all post-limiter audio reaches target LUFS.
 

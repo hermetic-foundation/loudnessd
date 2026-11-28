@@ -274,6 +274,53 @@ standalone config file or translate it into NixOS module settings.
 
 ## Inspecting streams
 
+Open a live view of the PipeWire audio graph:
+
+```console
+loudnessd inspect
+```
+
+**Devices** lists playback sinks and capture sources with their readable
+master volume and mute settings. A sink used as a capture monitor does not
+repeat its master control. These rows do not show measured loudness.
+
+**Applications** groups streams by app, even when they use different devices.
+`P` marks playback and `C` marks capture. Each stream has one row with its
+device when space allows. The route view lists every destination or source.
+Each managed row shows the filter's input and output LUFS on the same scale,
+with applied gain and limiter reduction in dB between them. The per-app
+volume is a control, not another meter.
+At 80 columns, `N` is the native stream volume and `U` is loudnessd's
+downstream user volume. `G` is applied gain and `L` is limiter reduction.
+Unequal native channel volumes appear as a range, such as `N 75-100%`.
+The route view shows the individual channel volumes.
+
+The cursor starts on the first application. Use Up and Down to move within
+and between the lists. Press `r` for route details and `r` again to return
+to the meters. In route details, use Enter to expand a row, Left and Right to
+scroll through stages, `d` to show the DSP stages, and `p` to see linked ports.
+
+To compare two measurements, select a managed stream and press `s` to choose
+a metric. Press `1` or `2` to pin it from the meter view. Tab opens the
+two-minute timeline. Press Space to freeze or resume the display and `q`
+or Ctrl+C to quit.
+
+The inspector reads topology and status only. It does not open audio streams,
+change volume, or alter links. You can use the route view without a running
+loudnessd daemon. PipeWire links do not provide audio levels, so unmanaged
+streams, shared mixes, and boundaries without a meter remain unmetered.
+Loudnessd's output meter is before its downstream per-app volume control.
+A native playback volume still acts before loudnessd's input meter. The timeline
+aligns readings by their observation time, not by audio sample, and leaves
+gaps when no fresh reading arrives. Outside Nix, install PipeWire's
+`pw-dump` on `PATH`.
+
+Processed digital silence is distinct from a stale callback and from an
+unmetered route. `meter status missing` means the route includes a loudnessd
+filter, but the inspector has no matching status for that stream.
+Older daemons can supply live meter values, but only daemons
+that report stream and filter serials can supply pinnable history.
+
 List application playback and capture streams without changing the PipeWire
 graph:
 

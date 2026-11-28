@@ -22,6 +22,7 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
+  LOUDNESSD_PW_DUMP = lib.getExe' pipewire "pw-dump";
   nativeBuildInputs = [
     pkg-config
     rustPlatform.bindgenHook

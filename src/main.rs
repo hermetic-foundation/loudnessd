@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod inspect;
+
 use std::{
     fs::OpenOptions,
     io::{self, BufRead, Write},
@@ -15,6 +17,7 @@ use loudnessd::{
 fn usage() {
     eprintln!(
         "loudnessd [--config PATH] [--daemon | --list-streams]\n\
+         loudnessd inspect\n\
          loudnessd monitor [--duration SECONDS] [--interval MILLISECONDS] [--output PATH] [--expect-active COUNT]\n\n\
          loudnessd msg status|status-json|reload|enable|disable|export\n\
          loudnessd msg set APP playback|capture on|off\n\
@@ -60,6 +63,14 @@ fn create_starter_config(path: &Path) -> io::Result<bool> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let all_arguments: Vec<_> = std::env::args().skip(1).collect();
+    if all_arguments.first().map(String::as_str) == Some("inspect") {
+        match &all_arguments[1..] {
+            [] => inspect::run()?,
+            [help] if matches!(help.as_str(), "--help" | "-h") => usage(),
+            _ => return Err("usage: loudnessd inspect".into()),
+        }
+        return Ok(());
+    }
     if all_arguments.first().map(String::as_str) == Some("msg") {
         let response = ipc::send(&ipc::default_socket_path()?, &all_arguments[1..])?;
         print!("{response}");

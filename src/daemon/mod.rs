@@ -56,11 +56,13 @@ const PIPEWIRE_SAMPLE_RATE: u32 = 48_000;
 enum ManagedStream {
     Connecting {
         stream: DiscoveredStream,
+        node_serial: Option<u64>,
         filter: ConnectedFilter,
         control: StreamControl,
     },
     Active {
         stream: DiscoveredStream,
+        node_serial: Option<u64>,
         filter: ConnectedFilter,
         control: StreamControl,
         route: ActiveRoute<OwnedLinks>,
@@ -204,7 +206,7 @@ impl Daemon {
             if let Some(volume) = self
                 .user_volumes
                 .get(&stream.node_id)
-                .filter(|volume| volume.published)
+                .filter(|volume| volume.published && stream.node_serial == Some(volume.serial))
             {
                 stream.user_volume = Some(volume.level);
                 stream.user_muted = Some(volume.muted);
@@ -327,6 +329,7 @@ impl Daemon {
             }
             let Some(ManagedStream::Active {
                 stream,
+                node_serial,
                 mut filter,
                 control,
                 route,
@@ -366,6 +369,7 @@ impl Daemon {
                     node_id,
                     ManagedStream::Connecting {
                         stream,
+                        node_serial,
                         filter,
                         control,
                     },
@@ -399,6 +403,7 @@ impl Daemon {
                         node_id,
                         ManagedStream::Active {
                             stream,
+                            node_serial,
                             filter,
                             control,
                             route: error.route,
@@ -414,8 +419,19 @@ impl Daemon {
         if !self.enabled {
             return;
         }
-        let streams: Vec<_> = self.graph.borrow().streams().cloned().collect();
-        for stream in streams {
+        let streams: Vec<_> = {
+            let graph = self.graph.borrow();
+            graph
+                .streams()
+                .map(|stream| {
+                    (
+                        stream.clone(),
+                        graph.node_serials.get(&stream.node_id).copied(),
+                    )
+                })
+                .collect()
+        };
+        for (stream, node_serial) in streams {
             if self.managed.contains_key(&stream.node_id)
                 || self.skipped.contains_key(&stream.node_id)
             {
@@ -461,6 +477,7 @@ impl Daemon {
                         stream.node_id,
                         ManagedStream::Connecting {
                             stream,
+                            node_serial,
                             filter,
                             control,
                         },
@@ -517,17 +534,22 @@ impl Daemon {
         for node_id in pending {
             let Some(ManagedStream::Connecting {
                 stream,
+                node_serial,
                 mut filter,
                 control,
             }) = self.managed.remove(&node_id)
             else {
                 continue;
             };
+            if self.graph.borrow().node_serials.get(&node_id).copied() != node_serial {
+                continue;
+            }
             let Some(filter_node_id) = filter.node_id() else {
                 self.managed.insert(
                     node_id,
                     ManagedStream::Connecting {
                         stream,
+                        node_serial,
                         filter,
                         control,
                     },
@@ -552,6 +574,7 @@ impl Daemon {
                         node_id,
                         ManagedStream::Connecting {
                             stream,
+                            node_serial,
                             filter,
                             control,
                         },
@@ -587,6 +610,7 @@ impl Daemon {
                         node_id,
                         ManagedStream::Active {
                             stream,
+                            node_serial,
                             filter,
                             control,
                             route,
@@ -682,15 +706,17 @@ impl Daemon {
                 self.managed.insert(node_id, stream);
                 continue;
             }
-            let (stream, mut filter, control, route) = match stream {
+            let (stream, node_serial, mut filter, control, route) = match stream {
                 ManagedStream::Active {
                     stream,
+                    node_serial,
                     filter,
                     control,
                     route,
-                } => (stream, filter, control, route),
+                } => (stream, node_serial, filter, control, route),
                 ManagedStream::Connecting {
                     stream,
+                    node_serial,
                     mut filter,
                     control,
                 } => {
@@ -702,6 +728,7 @@ impl Daemon {
                             node_id,
                             ManagedStream::Connecting {
                                 stream,
+                                node_serial,
                                 filter,
                                 control,
                             },
@@ -742,6 +769,7 @@ impl Daemon {
                         node_id,
                         ManagedStream::Active {
                             stream,
+                            node_serial,
                             filter,
                             control,
                             route: error.route,

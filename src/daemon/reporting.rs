@@ -52,37 +52,39 @@ fn stream_status(
     controllers: &ControllerBank,
     graph: &GraphState,
 ) -> StreamStatus {
-    let (filter_node_id, filter_state, filter_error, lifecycle, route, control) = match managed {
+    let (node_serial, filter, lifecycle, route, control) = match managed {
         ManagedStream::Connecting {
-            filter, control, ..
-        } => {
-            let (state, error) = filter.state();
-            (
-                filter.node_id(),
-                filter_state_name(state),
-                error,
-                StreamLifecycle::Connecting,
-                RouteStatus::Connecting,
-                control,
-            )
-        }
+            node_serial,
+            filter,
+            control,
+            ..
+        } => (
+            *node_serial,
+            filter,
+            StreamLifecycle::Connecting,
+            RouteStatus::Connecting,
+            control,
+        ),
         ManagedStream::Active {
+            node_serial,
             filter,
             control,
             route,
             ..
-        } => {
-            let (state, error) = filter.state();
-            (
-                filter.node_id(),
-                filter_state_name(state),
-                error,
-                StreamLifecycle::Active,
-                route_status(route_health(route.plan(), graph)),
-                control,
-            )
-        }
+        } => (
+            *node_serial,
+            filter,
+            StreamLifecycle::Active,
+            if graph.node_serials.get(&node_id).copied() == *node_serial {
+                route_status(route_health(route.plan(), graph))
+            } else {
+                RouteStatus::Broken
+            },
+            control,
+        ),
     };
+    let (filter_state, filter_error) = filter.state();
+    let audio_observation = filter.audio_observation();
     let update = control.last_update();
     let meter = update.map(|update| update.meter);
     let controller_config = controllers.config(control.domain());
@@ -95,16 +97,19 @@ fn stream_status(
 
     StreamStatus {
         node_id,
+        node_serial,
         post_volume_supported: super::user_volume::SUPPORTED
             && control.domain() == SignalDomain::Playback,
         user_volume: None,
         user_muted: None,
-        filter_node_id,
-        filter_state: Some(filter_state),
+        filter_node_id: filter.node_id(),
+        filter_node_serial: filter.node_serial(),
+        filter_state: Some(filter_state_name(filter_state)),
         filter_error,
         domain: domain_name(control.domain()).to_owned(),
         application: control.application_id().to_owned(),
         meter_sequence: meter.map(|meter| meter.sequence),
+        audio_observation,
         lifecycle,
         route,
         control: update

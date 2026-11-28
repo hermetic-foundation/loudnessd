@@ -16,6 +16,7 @@ use crate::normalization::dsp::{
     gain::{GainStage, TruePeakLimiter},
     meter::{LoudnessMeter, MeterReading},
 };
+use crate::status::{AudioObservation, AudioState};
 
 const MAX_METER_CHANNELS: usize = 64;
 const PREPARED_SAMPLE_RATES: [u32; 7] = [22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 192_000];
@@ -36,6 +37,7 @@ pub(super) struct FilterCallbackData {
     processing_states: Vec<ProcessingState>,
     active_processing_state: Option<usize>,
     latest_metrics: PublishedMetrics,
+    audio_observation: AtomicU64,
     maximum_limiter_reduction_db: f32,
     dynamics: Option<FastCut>,
 }
@@ -83,6 +85,7 @@ impl Default for FilterCallbackData {
             processing_states: Vec::new(),
             active_processing_state: None,
             latest_metrics: PublishedMetrics::default(),
+            audio_observation: AtomicU64::new(0),
             maximum_limiter_reduction_db: 0.0,
             dynamics: None,
         }
@@ -90,6 +93,31 @@ impl Default for FilterCallbackData {
 }
 
 impl FilterCallbackData {
+    fn publish_audio_observation(&self, state: AudioState) {
+        let state_bits = match state {
+            AudioState::Unavailable => 0,
+            AudioState::Signal => 1,
+            AudioState::Silent => 2,
+        };
+        // A single writer publishes the heartbeat and state together.
+        let previous = self.audio_observation.load(Ordering::Relaxed);
+        let next = (previous & !3).wrapping_add(4) | state_bits;
+        self.audio_observation.store(next, Ordering::Release);
+    }
+
+    pub(super) fn audio_observation(&self) -> Option<AudioObservation> {
+        let published = self.audio_observation.load(Ordering::Acquire);
+        let sequence = published >> 2;
+        (sequence != 0).then_some(AudioObservation {
+            sequence,
+            state: match published & 3 {
+                1 => AudioState::Signal,
+                2 => AudioState::Silent,
+                _ => AudioState::Unavailable,
+            },
+        })
+    }
+
     pub(super) fn handoff(&self, mode: u32) {
         self.handoff.store(mode, Ordering::Release);
     }
@@ -383,13 +411,18 @@ pub(super) unsafe extern "C" fn callback(
             position.as_ref(),
         )
     };
-    let (Some(data), Some(position)) = (data, position) else {
+    let Some(data) = data else {
         return;
     };
-    let Ok(sample_count) = u32::try_from(position.clock.duration) else {
+    let Some((position, sample_count)) = position.and_then(|position| {
+        let count = u32::try_from(position.clock.duration).ok()?;
+        Some((position, count))
+    }) else {
+        data.publish_audio_observation(AudioState::Unavailable);
         return;
     };
     let Some(buffers) = CycleBuffers::acquire(&data.ports, sample_count) else {
+        data.publish_audio_observation(AudioState::Unavailable);
         return;
     };
 
@@ -440,10 +473,16 @@ unsafe fn process_cycle(
                 Ordering::Release,
             );
         }
+        data.publish_audio_observation(AudioState::Unavailable);
         return;
     }
     data.handoff_ack.store(0, Ordering::Release);
     let processing_state = processing_state_index(&data.processing_states, sample_rate);
+    let audio_state = if processing_state.is_some() {
+        source_audio_state(&data.ports, buffers, sample_count)
+    } else {
+        AudioState::Unavailable
+    };
     if data.active_processing_state != processing_state {
         if let Some(index) = processing_state {
             data.processing_states[index].reset();
@@ -576,6 +615,38 @@ unsafe fn process_cycle(
                 .as_ref()
                 .map_or(0, FastCut::reduction_sequence),
         });
+    }
+    data.publish_audio_observation(audio_state);
+}
+
+fn source_audio_state(
+    ports: &[CallbackPort],
+    buffers: &CycleBuffers,
+    sample_count: u32,
+) -> AudioState {
+    if sample_count == 0
+        || !ports
+            .iter()
+            .any(|port| port.direction == PortDirection::Input)
+        || (0..ports.len()).any(|index| buffers.get(index).is_none())
+    {
+        return AudioState::Unavailable;
+    }
+    let silent = ports
+        .iter()
+        .enumerate()
+        .filter(|(_, port)| port.direction == PortDirection::Input)
+        .all(|(index, _)| {
+            let input = buffers.get(index).expect("all buffers were checked");
+            // SAFETY: Input buffers are readable for this process cycle.
+            unsafe { std::slice::from_raw_parts(input.as_ptr(), sample_count as usize) }
+                .iter()
+                .all(|&sample| sample == 0.0)
+        });
+    if silent {
+        AudioState::Silent
+    } else {
+        AudioState::Signal
     }
 }
 
@@ -782,6 +853,64 @@ mod tests {
             None
         );
         assert_eq!(processing_state_index(&data.processing_states, None), None);
+    }
+
+    #[test]
+    fn audio_observation_distinguishes_silence_from_missing_and_stopped_callbacks() {
+        const FRAMES: usize = 480;
+        let mut data = callback_data_with_stereo_ports();
+        data.enable_meter(48_000).unwrap();
+        let mut left = [0.0; FRAMES];
+        let mut right = [0.25; FRAMES];
+        let mut left_out = [0.0; FRAMES];
+        let mut right_out = [0.0; FRAMES];
+        let mut buffers = CycleBuffers {
+            pointers: {
+                let mut pointers = [std::ptr::null_mut(); MAX_METER_CHANNELS];
+                pointers[..4].copy_from_slice(&[
+                    left.as_mut_ptr(),
+                    left_out.as_mut_ptr(),
+                    right.as_mut_ptr(),
+                    right_out.as_mut_ptr(),
+                ]);
+                pointers
+            },
+            len: 4,
+        };
+        let process = |data: &mut FilterCallbackData, buffers: &CycleBuffers| {
+            // SAFETY: The arrays backing the present buffers are valid for all FRAMES samples.
+            unsafe { process_cycle(data, buffers, Some(48_000), FRAMES as u32) };
+            data.audio_observation().unwrap()
+        };
+
+        assert_eq!(data.audio_observation(), None);
+        assert_eq!(
+            process(&mut data, &buffers),
+            AudioObservation {
+                sequence: 1,
+                state: AudioState::Signal,
+            }
+        );
+        right.fill(-0.0);
+        let silent = process(&mut data, &buffers);
+        assert_eq!(
+            silent,
+            AudioObservation {
+                sequence: 2,
+                state: AudioState::Silent,
+            }
+        );
+        assert_eq!(data.audio_observation(), Some(silent));
+        assert_eq!(data.latest_meter_snapshot(), None);
+
+        buffers.pointers[2] = std::ptr::null_mut();
+        assert_eq!(
+            process(&mut data, &buffers),
+            AudioObservation {
+                sequence: 3,
+                state: AudioState::Unavailable,
+            }
+        );
     }
 
     #[test]

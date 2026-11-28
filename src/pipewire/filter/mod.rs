@@ -14,6 +14,7 @@ use ::pipewire::{core::CoreRc, loop_::Loop, properties::properties, sys};
 mod process;
 
 use crate::normalization::ControllerConfig;
+use crate::status::AudioObservation;
 use process::FilterCallbackData;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -373,6 +374,31 @@ impl UnconnectedFilter {
 }
 
 impl ConnectedFilter {
+    pub(crate) fn node_serial(&self) -> Option<u64> {
+        self.node_id()?;
+        // PipeWire copies the server's bound properties into this filter's own
+        // properties when it assigns the node ID. Both are read on the main loop.
+        let properties = unsafe {
+            sys::pw_filter_get_properties(self.filter.raw.as_ptr(), std::ptr::null_mut())
+        };
+        if properties.is_null() {
+            return None;
+        }
+        let serial = unsafe { sys::pw_properties_get(properties, c"object.serial".as_ptr()) };
+        if serial.is_null() {
+            return None;
+        }
+        unsafe { CStr::from_ptr(serial) }
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()
+    }
+
+    pub(crate) fn audio_observation(&self) -> Option<AudioObservation> {
+        self.filter.callback_data.audio_observation()
+    }
+
     pub(crate) fn handoff(&self, mode: u32) {
         self.filter.callback_data.handoff(mode);
     }

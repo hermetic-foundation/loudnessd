@@ -28,9 +28,27 @@ pub enum ControlStatus {
     Converging,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioState {
+    Signal,
+    Silent,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AudioObservation {
+    /// Advances for each processing callback, independently of the loudness meter.
+    pub sequence: u64,
+    /// Whether the callback processed a nonzero or all-zero source block, or lacked usable audio.
+    pub state: AudioState,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StreamStatus {
     pub node_id: u32,
+    #[serde(default)]
+    pub node_serial: Option<u64>,
     #[serde(default)]
     pub post_volume_supported: bool,
     #[serde(default)]
@@ -39,12 +57,16 @@ pub struct StreamStatus {
     pub user_muted: Option<bool>,
     pub filter_node_id: Option<u32>,
     #[serde(default)]
+    pub filter_node_serial: Option<u64>,
+    #[serde(default)]
     pub filter_state: Option<String>,
     #[serde(default)]
     pub filter_error: Option<String>,
     pub domain: String,
     pub application: String,
     pub meter_sequence: Option<u64>,
+    #[serde(default)]
+    pub audio_observation: Option<AudioObservation>,
     pub lifecycle: StreamLifecycle,
     pub route: RouteStatus,
     pub control: ControlStatus,
@@ -119,7 +141,7 @@ impl DaemonStatus {
         }
         for stream in &self.streams {
             output.push_str(&format!(
-                "stream={} filter={} filter_state={} filter_error={} domain={} application={} sequence={} state={} route={} control={} target_lufs={:.2} source_lufs={} source_peak_dbtp={} output_lufs={} output_peak_dbtp={} gain_db={:.2} gain_clamped={} limiter_db={:.2} limiter_max_db={:.2} source_momentary_lufs={} reference_lufs={} requested_gain_db={:.2} fast_cut_hold_seconds={:.3}\n",
+                "stream={} filter={} filter_state={} filter_error={} domain={} application={} sequence={} state={} route={} control={} target_lufs={:.2} source_lufs={} source_peak_dbtp={} output_lufs={} output_peak_dbtp={} gain_db={:.2} gain_clamped={} limiter_db={:.2} limiter_max_db={:.2} source_momentary_lufs={} reference_lufs={} requested_gain_db={:.2} fast_cut_hold_seconds={:.3} node_serial={} filter_node_serial={} audio_sequence={} audio_state={}\n",
                 stream.node_id,
                 stream
                     .filter_node_id
@@ -149,6 +171,14 @@ impl DaemonStatus {
                 format_metric(stream.reference_lufs),
                 stream.requested_gain_db,
                 stream.fast_cut_hold_seconds,
+                format_serial(stream.node_serial),
+                format_serial(stream.filter_node_serial),
+                format_serial(stream.audio_observation.map(|audio| audio.sequence)),
+                stream.audio_observation.map_or("unavailable", |audio| match audio.state {
+                    AudioState::Signal => "signal",
+                    AudioState::Silent => "silent",
+                    AudioState::Unavailable => "unavailable",
+                }),
             ));
         }
         for stream in &self.skipped_streams {
@@ -199,6 +229,10 @@ fn format_metric(value: Option<f32>) -> String {
         .unwrap_or_else(|| "unavailable".to_owned())
 }
 
+fn format_serial(value: Option<u64>) -> String {
+    value.map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,15 +254,21 @@ mod tests {
             }),
             streams: vec![StreamStatus {
                 node_id: 42,
+                node_serial: Some(542),
                 post_volume_supported: true,
                 user_volume: None,
                 user_muted: None,
                 filter_node_id: Some(84),
+                filter_node_serial: Some(584),
                 filter_state: Some("streaming".to_owned()),
                 filter_error: None,
                 domain: "playback".to_owned(),
                 application: "browser".to_owned(),
                 meter_sequence: Some(12),
+                audio_observation: Some(AudioObservation {
+                    sequence: 40,
+                    state: AudioState::Signal,
+                }),
                 lifecycle: StreamLifecycle::Active,
                 route: RouteStatus::Healthy,
                 control: ControlStatus::Settled,
@@ -258,6 +298,9 @@ mod tests {
         assert!(text.contains("process_pid=123 process_start_time_ticks=4567"));
         assert!(text.contains("route=healthy control=settled"));
         assert!(text.contains("stream=42 filter=84"));
+        assert!(text.contains(
+            "node_serial=542 filter_node_serial=584 audio_sequence=40 audio_state=signal"
+        ));
         assert!(text.contains("filter_state=streaming filter_error=none"));
         assert!(text.contains("output_lufs=-13.10"));
         assert!(text.contains(
@@ -273,6 +316,10 @@ mod tests {
         assert_eq!(json["process"]["start_time_ticks"], 4_567);
         assert_eq!(json["process"]["rss_bytes"], 1_572_864);
         assert_eq!(json["streams"][0]["meter_sequence"], 12);
+        assert_eq!(json["streams"][0]["node_serial"], 542);
+        assert_eq!(json["streams"][0]["filter_node_serial"], 584);
+        assert_eq!(json["streams"][0]["audio_observation"]["sequence"], 40);
+        assert_eq!(json["streams"][0]["audio_observation"]["state"], "signal");
         assert_eq!(json["streams"][0]["target_lufs"], -13.0);
         let output_lufs = json["streams"][0]["output_lufs"].as_f64().unwrap();
         assert!((output_lufs - -13.1).abs() < 0.0001);
@@ -287,6 +334,9 @@ mod tests {
         let mut legacy = json;
         let stream = legacy["streams"][0].as_object_mut().unwrap();
         for field in [
+            "node_serial",
+            "filter_node_serial",
+            "audio_observation",
             "source_momentary_lufs",
             "reference_lufs",
             "requested_gain_db",
@@ -295,6 +345,9 @@ mod tests {
             stream.remove(field);
         }
         let decoded: DaemonStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.streams[0].node_serial, None);
+        assert_eq!(decoded.streams[0].filter_node_serial, None);
+        assert_eq!(decoded.streams[0].audio_observation, None);
         assert_eq!(decoded.streams[0].reference_lufs, None);
         assert_eq!(decoded.streams[0].source_momentary_lufs, None);
         assert_eq!(decoded.streams[0].fast_cut_hold_seconds, 0.0);

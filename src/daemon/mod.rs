@@ -43,6 +43,7 @@ mod process_metrics;
 mod recovery;
 mod reporting;
 pub mod runtime_config;
+mod share;
 mod user_volume;
 
 use command::Command;
@@ -77,6 +78,7 @@ struct Daemon {
     controllers: ControllerBank,
     managed: HashMap<u32, ManagedStream>,
     skipped: HashMap<u32, SkippedStreamStatus>,
+    share_skipped: HashSet<u32>,
     channel_settler: ChannelSettler,
     retained_direct_links: Vec<OwnedLinks>,
     recovery_journal: RecoveryJournal,
@@ -98,6 +100,7 @@ impl Daemon {
         self.remove_disappeared_streams();
         self.prune_retained_direct_links();
         self.reconcile_routes();
+        self.reconcile_share_policy();
         self.discover_streams();
         self.connect_pending_filters();
         let resume: Vec<_> = self
@@ -490,14 +493,18 @@ impl Daemon {
     }
 
     fn connect_pending_filters(&mut self) {
-        let pending: Vec<_> = self
+        let mut pending: Vec<_> = self
             .managed
             .iter()
             .filter_map(|(node_id, managed)| {
-                matches!(managed, ManagedStream::Connecting { .. }).then_some(*node_id)
+                let ManagedStream::Connecting { stream, .. } = managed else {
+                    return None;
+                };
+                Some((stream.domain == SignalDomain::Capture, *node_id))
             })
             .collect();
-        for node_id in pending {
+        pending.sort_unstable();
+        for (_, node_id) in pending {
             let Some(ManagedStream::Connecting {
                 stream,
                 node_serial,
@@ -553,6 +560,18 @@ impl Daemon {
                     continue;
                 }
             };
+            if stream.domain == SignalDomain::Playback && !self.prepare_share_cutover(&plan) {
+                self.managed.insert(
+                    node_id,
+                    ManagedStream::Connecting {
+                        stream,
+                        node_serial,
+                        filter,
+                        control,
+                    },
+                );
+                continue;
+            }
             if !self.sync_recovery_journal(Some(&plan)) {
                 self.skip_stream(&stream, "recovery journal update failed");
                 continue;
@@ -829,6 +848,7 @@ pub fn run(
         controllers,
         managed: HashMap::new(),
         skipped: HashMap::new(),
+        share_skipped: HashSet::new(),
         channel_settler: ChannelSettler::default(),
         retained_direct_links: Vec::new(),
         recovery_journal,

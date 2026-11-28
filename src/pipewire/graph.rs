@@ -28,6 +28,14 @@ pub struct DiscoveredStream {
     pub media_name: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NodeMetadata {
+    pub name: Option<String>,
+    pub media_class: Option<String>,
+    pub client_id: Option<String>,
+    pub link_group: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegistryEvent {
     Added(DiscoveredStream),
@@ -88,9 +96,11 @@ pub struct GraphState {
     pub volume_requests: HashMap<u32, i32>,
     pub volume_replies: HashMap<u32, NodeVolume>,
     pub node_serials: HashMap<u32, u64>,
+    node_metadata: HashMap<u32, NodeMetadata>,
     streams: HashMap<u32, DiscoveredStream>,
     streams_with_node_info: HashSet<u32>,
     ports: HashMap<u32, DiscoveredPort>,
+    monitor_ports: HashSet<u32>,
     links: HashMap<u32, DiscoveredLink>,
 }
 
@@ -118,20 +128,8 @@ impl GraphState {
 
     pub fn remove(&mut self, object: &GraphObject) {
         match object {
-            GraphObject::Stream(stream) => {
-                self.streams.remove(&stream.node_id);
-                self.streams_with_node_info.remove(&stream.node_id);
-                self.ports.retain(|_, port| port.node_id != stream.node_id);
-                self.links.retain(|_, link| {
-                    link.output_node_id != stream.node_id && link.input_node_id != stream.node_id
-                });
-            }
-            GraphObject::Port(port) => {
-                self.ports.remove(&port.port_id);
-                self.links.retain(|_, link| {
-                    link.output_port_id != port.port_id && link.input_port_id != port.port_id
-                });
-            }
+            GraphObject::Stream(stream) => self.remove_node(stream.node_id),
+            GraphObject::Port(port) => self.remove_port(port.port_id),
             GraphObject::Link(link) => {
                 self.links.remove(&link.link_id);
             }
@@ -143,21 +141,43 @@ impl GraphState {
         self.volume_requests.remove(&id);
         self.volume_replies.remove(&id);
         self.node_serials.remove(&id);
-        if let Some(stream) = self.streams.remove(&id) {
-            self.streams_with_node_info.remove(&id);
-            self.ports.retain(|_, port| port.node_id != stream.node_id);
-            self.links.retain(|_, link| {
-                link.output_node_id != stream.node_id && link.input_node_id != stream.node_id
-            });
+        if self.node_metadata.contains_key(&id) || self.streams.contains_key(&id) {
+            self.remove_node(id);
             return;
         }
-        if let Some(port) = self.ports.remove(&id) {
-            self.links.retain(|_, link| {
-                link.output_port_id != port.port_id && link.input_port_id != port.port_id
-            });
+        if self.ports.contains_key(&id) {
+            self.remove_port(id);
             return;
         }
         self.links.remove(&id);
+    }
+
+    fn remove_node(&mut self, id: u32) {
+        self.node_metadata.remove(&id);
+        self.streams.remove(&id);
+        self.streams_with_node_info.remove(&id);
+        self.ports.retain(|_, port| port.node_id != id);
+        self.monitor_ports
+            .retain(|port_id| self.ports.contains_key(port_id));
+        self.links
+            .retain(|_, link| link.output_node_id != id && link.input_node_id != id);
+    }
+
+    fn remove_port(&mut self, id: u32) {
+        self.ports.remove(&id);
+        self.monitor_ports.remove(&id);
+        self.links
+            .retain(|_, link| link.output_port_id != id && link.input_port_id != id);
+    }
+
+    pub(crate) fn node_metadata(&self, node_id: u32) -> Option<&NodeMetadata> {
+        self.node_metadata.get(&node_id)
+    }
+
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = (u32, &NodeMetadata)> {
+        self.node_metadata
+            .iter()
+            .map(|(&id, metadata)| (id, metadata))
     }
 
     pub fn stream(&self, node_id: u32) -> Option<&DiscoveredStream> {
@@ -174,6 +194,22 @@ impl GraphState {
 
     pub fn ports(&self) -> impl ExactSizeIterator<Item = &DiscoveredPort> {
         self.ports.values()
+    }
+
+    pub(crate) fn port(&self, port_id: u32) -> Option<&DiscoveredPort> {
+        self.ports.get(&port_id)
+    }
+
+    pub(crate) fn is_monitor_port(&self, port_id: u32) -> bool {
+        self.monitor_ports.contains(&port_id)
+    }
+
+    pub(crate) fn set_monitor_port(&mut self, port_id: u32, monitor: bool) {
+        if monitor {
+            self.monitor_ports.insert(port_id);
+        } else {
+            self.monitor_ports.remove(&port_id);
+        }
     }
 
     pub fn links(&self) -> impl ExactSizeIterator<Item = &DiscoveredLink> {
@@ -207,6 +243,18 @@ impl GraphState {
             .is_some_and(|port| port.node_id == node_id && port.direction == direction)
     }
 
+    pub(crate) fn update_node_properties<'a>(
+        &mut self,
+        node_id: u32,
+        property: impl Fn(&str) -> Option<&'a str>,
+    ) {
+        let metadata = self.node_metadata.entry(node_id).or_default();
+        update_if_present(&mut metadata.name, property("node.name"));
+        update_if_present(&mut metadata.media_class, property("media.class"));
+        update_if_present(&mut metadata.client_id, property("client.id"));
+        update_if_present(&mut metadata.link_group, property("node.link-group"));
+    }
+
     fn update_stream_properties<'a>(
         &mut self,
         node_id: u32,
@@ -223,6 +271,7 @@ impl GraphState {
             property("application.process.binary"),
         );
         update_if_present(&mut stream.media_name, property("media.name"));
+        self.update_node_properties(node_id, property);
     }
 }
 
@@ -335,11 +384,24 @@ pub fn track_graph(registry: &RegistryRc) -> (Rc<RefCell<GraphState>>, GraphTrac
             let Some(properties) = global.props.as_ref() else {
                 return;
             };
-            if let Some(object) =
-                discover_graph_object(&global.type_, global.id, |key| properties.get(key))
-            {
+            let property = |key: &str| properties.get(key);
+            if global.type_ == ObjectType::Node {
+                added_state
+                    .borrow_mut()
+                    .update_node_properties(global.id, property);
+            }
+            if let Some(object) = discover_graph_object(&global.type_, global.id, property) {
                 let is_stream = matches!(object, GraphObject::Stream(_));
-                added_state.borrow_mut().insert(object);
+                {
+                    let mut state = added_state.borrow_mut();
+                    if matches!(object, GraphObject::Port(_)) {
+                        state.set_monitor_port(
+                            global.id,
+                            matches!(property("port.monitor"), Some("true" | "1")),
+                        );
+                    }
+                    state.insert(object);
+                }
                 if !is_stream {
                     return;
                 }
@@ -803,8 +865,15 @@ mod tests {
         let properties = HashMap::from([
             ("application.id", "org.example.Player"),
             ("media.name", "Example Track"),
+            ("node.link-group", "player-group"),
         ]);
 
+        state.update_node_properties(10, |key| match key {
+            "node.name" => Some("player-output"),
+            "media.class" => Some("Stream/Output/Audio"),
+            "client.id" => Some("5"),
+            _ => None,
+        });
         state.update_stream_properties(10, |key| properties.get(key).copied());
         state.update_stream_properties(10, |_| None);
 
@@ -820,6 +889,45 @@ mod tests {
             })
         );
         assert!(state.has_node_info(10));
+
+        let metadata = state.node_metadata(10).unwrap();
+        assert_eq!(metadata.name.as_deref(), Some("player-output"));
+        assert_eq!(metadata.media_class.as_deref(), Some("Stream/Output/Audio"));
+        assert_eq!(metadata.client_id.as_deref(), Some("5"));
+        assert_eq!(metadata.link_group.as_deref(), Some("player-group"));
+    }
+
+    #[test]
+    fn removing_a_passive_node_clears_its_monitor_ports_and_links() {
+        let mut state = GraphState::default();
+        state.update_node_properties(10, |key| match key {
+            "node.name" => Some("vencord-sink"),
+            "media.class" => Some("Audio/Sink/Virtual"),
+            _ => None,
+        });
+        state.insert(GraphObject::Port(DiscoveredPort {
+            port_id: 11,
+            node_id: 10,
+            direction: PortDirection::Output,
+            name: Some("monitor_FL".to_owned()),
+            channel: Some("FL".to_owned()),
+            format_dsp: None,
+        }));
+        state.set_monitor_port(11, true);
+        state.insert(GraphObject::Link(DiscoveredLink {
+            link_id: 12,
+            output_node_id: 10,
+            output_port_id: 11,
+            input_node_id: 20,
+            input_port_id: 21,
+        }));
+
+        state.remove_id(10);
+
+        assert!(state.node_metadata(10).is_none());
+        assert!(state.port(11).is_none());
+        assert!(!state.is_monitor_port(11));
+        assert!(!state.contains_link_id(12));
     }
 
     #[test]

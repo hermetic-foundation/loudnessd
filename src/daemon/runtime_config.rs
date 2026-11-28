@@ -34,6 +34,22 @@ impl RuntimeConfig {
         self.overrides.remove(application_id).is_some()
     }
 
+    pub fn explicit_enabled(&self, application_id: &str, domain: SignalDomain) -> Option<bool> {
+        let enabled = |policy: &ApplicationPolicyOverride| match domain {
+            SignalDomain::Playback => policy.playback,
+            SignalDomain::Capture => policy.capture,
+        };
+        self.overrides
+            .get(application_id)
+            .and_then(enabled)
+            .or_else(|| {
+                self.baseline
+                    .applications
+                    .get(application_id)
+                    .and_then(enabled)
+            })
+    }
+
     pub fn effective(&self) -> UserConfig {
         let mut effective = self.baseline.clone();
         for (application_id, overlay) in &self.overrides {
@@ -82,6 +98,27 @@ mod tests {
         let player = config.effective().applications["player"];
         assert_eq!(player.playback, Some(false));
         assert_eq!(player.capture, Some(false));
+    }
+
+    #[test]
+    fn explicit_lookup_uses_per_application_options_by_direction() {
+        use SignalDomain::{Capture, Playback};
+
+        let mut config = RuntimeConfig::new(baseline());
+        assert_eq!(config.explicit_enabled("unknown", Capture), None);
+        assert_eq!(config.explicit_enabled("player", Playback), None);
+        assert_eq!(config.explicit_enabled("player", Capture), Some(false));
+
+        config.set("player", Playback, false);
+        assert_eq!(config.explicit_enabled("player", Playback), Some(false));
+        assert_eq!(config.explicit_enabled("player", Capture), Some(false));
+
+        config.set("player", Capture, true);
+        assert_eq!(config.explicit_enabled("player", Capture), Some(true));
+
+        assert!(config.reset("player"));
+        assert_eq!(config.explicit_enabled("player", Playback), None);
+        assert_eq!(config.explicit_enabled("player", Capture), Some(false));
     }
 
     #[test]

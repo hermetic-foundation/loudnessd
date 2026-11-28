@@ -15,6 +15,7 @@ impl Daemon {
         let graph = self.graph.borrow();
         self.retained_direct_links
             .retain(|links| links.ids().any(|id| graph.contains_link_id(id)));
+        self.pending_route_recovery = missing_live_routes(&graph, &self.pending_route_recovery);
     }
 
     fn direct_specs(&self, extra: Option<&RoutePlan>) -> Vec<LinkSpec> {
@@ -26,8 +27,12 @@ impl Daemon {
                 ManagedStream::Connecting { .. } => None,
             })
             .chain(extra)
-            .flat_map(|plan| plan.channels.iter().map(|channel| channel.original))
+            .flat_map(|plan| plan.live_direct_routes(&self.graph.borrow()))
             .collect();
+        specs.extend(missing_live_routes(
+            &self.graph.borrow(),
+            &self.pending_route_recovery,
+        ));
         specs.sort_by_key(|spec| (spec.output.port_id, spec.input.port_id));
         specs.dedup();
         specs
@@ -38,16 +43,6 @@ impl Daemon {
             Ok(()) => true,
             Err(error) => {
                 eprintln!("loudnessd: cannot update route recovery journal: {error}");
-                false
-            }
-        }
-    }
-
-    fn clear_recovery_journal(&self) -> bool {
-        match self.recovery_journal.replace(&[]) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("loudnessd: cannot clear route recovery journal: {error}");
                 false
             }
         }
@@ -66,60 +61,41 @@ impl Daemon {
         }
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !recovery_endpoints_present(&self.graph.borrow(), &specs) && Instant::now() < deadline
+        while !specs
+            .iter()
+            .all(|spec| recovery_endpoints_present(&self.graph.borrow(), spec))
+            && Instant::now() < deadline
         {
             self.main_loop
                 .loop_()
                 .iterate(Timeout::Finite(Duration::from_millis(20)));
         }
-        if !recovery_endpoints_present(&self.graph.borrow(), &specs) {
-            eprintln!("loudnessd: prior route endpoints disappeared; discarding recovery journal");
-            self.clear_recovery_journal();
-            return;
+        let missing = missing_live_routes(&self.graph.borrow(), &specs);
+        if !missing.is_empty() {
+            self.restore_prior_links(&missing);
         }
+        self.pending_route_recovery = missing_live_routes(&self.graph.borrow(), &specs);
+        self.sync_recovery_journal(None);
+    }
 
-        let missing: Vec<_> = specs
-            .iter()
-            .copied()
-            .filter(|spec| {
-                !self
-                    .graph
-                    .borrow()
-                    .contains_link(spec.output.port_id, spec.input.port_id)
-            })
-            .collect();
-        if missing.is_empty() {
-            self.clear_recovery_journal();
-            return;
-        }
-        match OwnedLinks::create_lingering(&self.core, &self.registry, &missing) {
+    fn restore_prior_links(&self, missing: &[LinkSpec]) {
+        match OwnedLinks::create_lingering(&self.core, &self.registry, missing) {
             Ok(links) => {
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while !missing.iter().all(|spec| {
-                    self.graph
-                        .borrow()
-                        .contains_link(spec.output.port_id, spec.input.port_id)
-                }) && Instant::now() < deadline
+                while !missing_live_routes(&self.graph.borrow(), missing).is_empty()
+                    && Instant::now() < deadline
                 {
                     self.main_loop
                         .loop_()
                         .iterate(Timeout::Finite(Duration::from_millis(20)));
                 }
-                if missing.iter().all(|spec| {
-                    self.graph
-                        .borrow()
-                        .contains_link(spec.output.port_id, spec.input.port_id)
-                }) {
-                    eprintln!(
-                        "loudnessd: restored {} direct links after an unclean exit",
-                        missing.len()
-                    );
-                    drop(links);
-                    self.clear_recovery_journal();
+                if missing_live_routes(&self.graph.borrow(), missing).is_empty() {
+                    eprintln!("loudnessd: repaired direct routes after an unclean exit");
                 } else {
                     eprintln!("loudnessd: timed out restoring direct links after an unclean exit");
-                    links.destroy_globals(&self.registry);
                 }
+                // A timed-out branch must not destroy another branch that was restored.
+                drop(links);
             }
             Err(error) => {
                 eprintln!("loudnessd: cannot restore routes after an unclean exit: {error}")
@@ -128,12 +104,71 @@ impl Daemon {
     }
 }
 
-fn recovery_endpoints_present(graph: &GraphState, specs: &[LinkSpec]) -> bool {
-    specs.iter().all(|spec| {
-        graph.contains_port(
-            spec.output.node_id,
-            spec.output.port_id,
-            PortDirection::Output,
-        ) && graph.contains_port(spec.input.node_id, spec.input.port_id, PortDirection::Input)
-    })
+fn recovery_endpoints_present(graph: &GraphState, spec: &LinkSpec) -> bool {
+    graph.contains_port(
+        spec.output.node_id,
+        spec.output.port_id,
+        PortDirection::Output,
+    ) && graph.contains_port(spec.input.node_id, spec.input.port_id, PortDirection::Input)
+}
+
+fn missing_live_routes(graph: &GraphState, specs: &[LinkSpec]) -> Vec<LinkSpec> {
+    specs
+        .iter()
+        .copied()
+        .filter(|spec| {
+            recovery_endpoints_present(graph, spec)
+                && !graph.contains_link(spec.output.port_id, spec.input.port_id)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipewire::{
+        graph::{DiscoveredLink, DiscoveredPort, GraphObject},
+        routing::LinkEndpoint,
+    };
+
+    #[test]
+    fn recovery_keeps_missing_local_branch_when_share_endpoint_disappears() {
+        let output = LinkEndpoint {
+            node_id: 2,
+            port_id: 3,
+        };
+        let destination = |node_id, port_id| LinkSpec {
+            output,
+            input: LinkEndpoint { node_id, port_id },
+        };
+        let local = destination(4, 5);
+        let surviving_share = destination(6, 7);
+        let vanished_share = destination(8, 9);
+        let mut graph = GraphState::default();
+        for (endpoint, direction) in [
+            (output, PortDirection::Output),
+            (local.input, PortDirection::Input),
+            (surviving_share.input, PortDirection::Input),
+        ] {
+            graph.insert(GraphObject::Port(DiscoveredPort {
+                port_id: endpoint.port_id,
+                node_id: endpoint.node_id,
+                direction,
+                name: None,
+                channel: Some("FL".into()),
+                format_dsp: None,
+            }));
+        }
+        graph.insert(GraphObject::Link(DiscoveredLink {
+            link_id: 10,
+            output_node_id: output.node_id,
+            output_port_id: output.port_id,
+            input_node_id: surviving_share.input.node_id,
+            input_port_id: surviving_share.input.port_id,
+        }));
+        assert_eq!(
+            missing_live_routes(&graph, &[vanished_share, local, surviving_share]),
+            vec![local]
+        );
+    }
 }

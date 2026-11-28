@@ -1,13 +1,45 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::{cell::Cell, rc::Rc};
+
 use ::pipewire::{
-    core::CoreRc, link::Link, properties::PropertiesBox, proxy::ProxyT, registry::RegistryRc,
+    core::CoreRc,
+    link::Link,
+    properties::PropertiesBox,
+    proxy::{ProxyListener, ProxyT},
+    registry::RegistryRc,
 };
 
 use super::LinkSpec;
 
 pub struct OwnedLinks {
-    links: Vec<Link>,
+    links: Vec<OwnedLink>,
+    lingering: bool,
+}
+
+struct OwnedLink {
+    _listener: ProxyListener,
+    global_id: Rc<Cell<Option<u32>>>,
+    _link: Link,
+}
+
+impl OwnedLink {
+    fn new(link: Link) -> Self {
+        let global_id = Rc::new(Cell::new(None));
+        let bound = Rc::clone(&global_id);
+        let removed = Rc::clone(&global_id);
+        let listener = link
+            .upcast_ref()
+            .add_listener_local()
+            .bound(move |id| bound.set(Some(id)))
+            .removed(move || removed.set(None))
+            .register();
+        Self {
+            _listener: listener,
+            global_id,
+            _link: link,
+        }
+    }
 }
 
 impl OwnedLinks {
@@ -31,11 +63,12 @@ impl OwnedLinks {
     ) -> Result<Self, ::pipewire::Error> {
         let mut owned = Self {
             links: Vec::with_capacity(specs.len()),
+            lingering: linger,
         };
         for spec in specs {
             let properties = link_properties(*spec, linger);
             match core.create_object::<Link>("link-factory", &properties) {
-                Ok(link) => owned.links.push(link),
+                Ok(link) => owned.links.push(OwnedLink::new(link)),
                 Err(error) => {
                     if let Some(registry) = registry {
                         owned.destroy_globals_in_place(registry);
@@ -50,7 +83,11 @@ impl OwnedLinks {
     }
 
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.links.iter().map(|link| link.upcast_ref().id())
+        self.links.iter().filter_map(|link| link.global_id.get())
+    }
+
+    pub(super) fn is_lingering(&self) -> bool {
+        self.lingering
     }
 
     pub fn len(&self) -> usize {

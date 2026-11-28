@@ -23,12 +23,12 @@ use crate::{
         filter::{ConnectedFilter, PortDirection, UnconnectedFilter},
         graph::{DiscoveredStream, GraphState, track_graph},
         routing::{
-            RouteHealth, RoutePlanError,
+            LinkSpec, RouteHealth, RoutePlanError,
             backend::PipewireRouteBackend,
             journal::{RecoveryJournal, path_for_socket},
             links::OwnedLinks,
             plan_route, route_health,
-            transaction::{ActiveRoute, bypass, install, release},
+            transaction::{ActiveRoute, bypass_to, install},
         },
     },
     runtime_config::RuntimeConfig,
@@ -80,6 +80,7 @@ struct Daemon {
     channel_settler: ChannelSettler,
     retained_direct_links: Vec<OwnedLinks>,
     recovery_journal: RecoveryJournal,
+    pending_route_recovery: Vec<LinkSpec>,
     config_path: PathBuf,
     runtime_config: RuntimeConfig,
     enabled: bool,
@@ -338,45 +339,7 @@ impl Daemon {
                 continue;
             };
             self.skipped.remove(&node_id);
-            if matches!(health, RouteHealth::Superseded | RouteHealth::EndpointsGone) {
-                let result = {
-                    let mut backend = PipewireRouteBackend::new(
-                        &self.main_loop,
-                        &self.core,
-                        &self.registry,
-                        Rc::clone(&self.graph),
-                        &mut filter,
-                        &mut self.retained_direct_links,
-                    );
-                    release(&mut backend, route)
-                };
-                let reason = match health {
-                    RouteHealth::Superseded => "route changed",
-                    RouteHealth::EndpointsGone => "route endpoint disappeared",
-                    RouteHealth::Healthy | RouteHealth::Broken => unreachable!(),
-                };
-                if let Err(error) = result {
-                    eprintln!(
-                        "loudnessd: stream {node_id} {reason}; filter deactivation failed: {}",
-                        error.error
-                    );
-                } else {
-                    eprintln!("loudnessd: stream {node_id} {reason}; reconnecting");
-                }
-                self.remember_dynamics(node_id, &filter);
-                self.sync_recovery_journal(None);
-                self.managed.insert(
-                    node_id,
-                    ManagedStream::Connecting {
-                        stream,
-                        node_serial,
-                        filter,
-                        control,
-                    },
-                );
-                continue;
-            }
-
+            let restore = route.plan().live_direct_routes(&self.graph.borrow());
             let result = {
                 let mut backend = PipewireRouteBackend::new(
                     &self.main_loop,
@@ -386,13 +349,16 @@ impl Daemon {
                     &mut filter,
                     &mut self.retained_direct_links,
                 );
-                bypass(&mut backend, route)
+                bypass_to(&mut backend, route, &restore)
             };
             match result {
                 Ok(bypassed) => {
                     self.retained_direct_links.push(bypassed.direct_links);
                     self.remember_dynamics(node_id, &filter);
-                    eprintln!("loudnessd: recovered broken route for stream {node_id}");
+                    self.channel_settler.retain(|id| id != node_id);
+                    eprintln!(
+                        "loudnessd: restored surviving paths for stream {node_id} ({health:?}); reconnecting"
+                    );
                 }
                 Err(error) => {
                     eprintln!(
@@ -460,7 +426,7 @@ impl Daemon {
                     .observe(stream.node_id, readiness, Instant::now(), settle_for);
             let channels = match readiness {
                 ChannelReadiness::Pending => continue,
-                ChannelReadiness::Ready(channels) => channels,
+                ChannelReadiness::Ready { channels, .. } => channels,
                 ChannelReadiness::Skipped(reason) => {
                     self.skip_stream(&stream, reason);
                     continue;
@@ -591,6 +557,10 @@ impl Daemon {
                 self.skip_stream(&stream, "recovery journal update failed");
                 continue;
             }
+            let originals = plan
+                .originals()
+                .map(|original| original.spec)
+                .collect::<Vec<_>>();
             let mut backend = PipewireRouteBackend::new(
                 &self.main_loop,
                 &self.core,
@@ -618,6 +588,7 @@ impl Daemon {
                     );
                 }
                 Err(error) => {
+                    self.pending_route_recovery.extend(originals);
                     eprintln!(
                         "loudnessd: stream {node_id} route installation failed at {:?}: {}",
                         error.operation, error.error
@@ -740,6 +711,7 @@ impl Daemon {
                     continue;
                 }
             };
+            let restore = route.plan().live_direct_routes(&self.graph.borrow());
             let result = {
                 let mut backend = PipewireRouteBackend::new(
                     &self.main_loop,
@@ -749,7 +721,7 @@ impl Daemon {
                     &mut filter,
                     &mut self.retained_direct_links,
                 );
-                bypass(&mut backend, route)
+                bypass_to(&mut backend, route, &restore)
             };
             match result {
                 Ok(bypassed) => {
@@ -860,6 +832,7 @@ pub fn run(
         channel_settler: ChannelSettler::default(),
         retained_direct_links: Vec::new(),
         recovery_journal,
+        pending_route_recovery: Vec::new(),
         config_path,
         runtime_config: RuntimeConfig::new(baseline),
         enabled: true,

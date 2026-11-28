@@ -112,7 +112,15 @@ pub fn bypass<B: RouteBackend<LinkSet = L>, L>(
     route: ActiveRoute<L>,
 ) -> Result<BypassedRoute<L>, BypassError<L, B::Error>> {
     let teardown = route.plan.teardown();
-    let direct_links = match backend.create_direct_links(&teardown.restore) {
+    bypass_to(backend, route, &teardown.restore)
+}
+
+pub fn bypass_to<B: RouteBackend<LinkSet = L>, L>(
+    backend: &mut B,
+    route: ActiveRoute<L>,
+    restore: &[LinkSpec],
+) -> Result<BypassedRoute<L>, BypassError<L, B::Error>> {
+    let direct_links = match backend.create_direct_links(restore) {
         Ok(links) => links,
         Err(error) => {
             return Err(BypassError {
@@ -182,6 +190,9 @@ mod tests {
         failure: Option<Failure>,
         creates: usize,
         events: Vec<&'static str>,
+        removed: Vec<OriginalLink>,
+        restored: Vec<LinkSpec>,
+        direct: Vec<LinkSpec>,
     }
 
     impl RouteBackend for FakeBackend {
@@ -200,12 +211,14 @@ mod tests {
 
         fn create_direct_links(
             &mut self,
-            _specs: &[LinkSpec],
+            specs: &[LinkSpec],
         ) -> Result<Self::LinkSet, Self::Error> {
-            self.create_links(&[])
+            self.direct = specs.to_vec();
+            self.create_links(specs)
         }
 
-        fn remove_originals(&mut self, _links: &[OriginalLink]) -> Result<(), Self::Error> {
+        fn remove_originals(&mut self, links: &[OriginalLink]) -> Result<(), Self::Error> {
+            self.removed = links.to_vec();
             self.events.push("remove-original");
             if self.failure == Some(Failure::Remove) {
                 Err(Failure::Remove)
@@ -214,7 +227,8 @@ mod tests {
             }
         }
 
-        fn restore_originals(&mut self, _specs: &[LinkSpec]) -> Result<(), Self::Error> {
+        fn restore_originals(&mut self, specs: &[LinkSpec]) -> Result<(), Self::Error> {
+            self.restored = specs.to_vec();
             self.creates += 1;
             self.events.push("restore");
             if self.failure == Some(Failure::Create(self.creates)) {
@@ -245,45 +259,60 @@ mod tests {
 
     fn plan() -> RoutePlan {
         let ports = [
-            DiscoveredPort {
-                port_id: 11,
-                node_id: 10,
-                direction: PortDirection::Output,
-                name: None,
-                channel: Some("FL".to_owned()),
-                format_dsp: None,
-            },
-            DiscoveredPort {
-                port_id: 31,
-                node_id: 30,
-                direction: PortDirection::Input,
-                name: None,
-                channel: Some("FL".to_owned()),
-                format_dsp: None,
-            },
-            DiscoveredPort {
-                port_id: 32,
-                node_id: 30,
-                direction: PortDirection::Output,
-                name: None,
-                channel: Some("FL".to_owned()),
-                format_dsp: None,
-            },
-        ];
-        plan_route(
-            SignalDomain::Playback,
-            10,
-            30,
-            &ports,
-            &[DiscoveredLink {
-                link_id: 40,
+            (11, 10, PortDirection::Output, "FL"),
+            (12, 10, PortDirection::Output, "FR"),
+            (31, 30, PortDirection::Input, "FL"),
+            (32, 30, PortDirection::Output, "FL"),
+            (33, 30, PortDirection::Input, "FR"),
+            (34, 30, PortDirection::Output, "FR"),
+        ]
+        .map(|(port_id, node_id, direction, channel)| DiscoveredPort {
+            port_id,
+            node_id,
+            direction,
+            name: None,
+            channel: Some(channel.to_owned()),
+            format_dsp: None,
+        });
+        let originals = [
+            (40, 11, 20, 21),
+            (41, 12, 20, 22),
+            (42, 11, 50, 51),
+            (43, 12, 50, 52),
+        ]
+        .map(
+            |(link_id, output_port_id, input_node_id, input_port_id)| DiscoveredLink {
+                link_id,
                 output_node_id: 10,
-                output_port_id: 11,
-                input_node_id: 20,
-                input_port_id: 21,
-            }],
-        )
-        .unwrap()
+                output_port_id,
+                input_node_id,
+                input_port_id,
+            },
+        );
+        plan_route(SignalDomain::Playback, 10, 30, &ports, &originals).unwrap()
+    }
+
+    fn assert_original_endpoints(specs: &[LinkSpec]) {
+        let endpoints: Vec<_> = specs
+            .iter()
+            .map(|spec| {
+                (
+                    spec.output.node_id,
+                    spec.output.port_id,
+                    spec.input.node_id,
+                    spec.input.port_id,
+                )
+            })
+            .collect();
+        assert_eq!(
+            endpoints,
+            [
+                (10, 11, 20, 21),
+                (10, 11, 50, 51),
+                (10, 12, 20, 22),
+                (10, 12, 50, 52)
+            ]
+        );
     }
 
     #[test]
@@ -292,6 +321,18 @@ mod tests {
         let route = install(&mut backend, plan()).unwrap();
 
         assert_eq!(route.plan().filter_node_id, 30);
+        let ids: Vec<_> = backend
+            .removed
+            .iter()
+            .map(|original| original.link_id)
+            .collect();
+        let specs: Vec<_> = backend
+            .removed
+            .iter()
+            .map(|original| original.spec)
+            .collect();
+        assert_eq!(ids, [40, 42, 41, 43]);
+        assert_original_endpoints(&specs);
         assert_eq!(backend.events, ["create", "remove-original", "activate"]);
     }
 
@@ -316,6 +357,7 @@ mod tests {
         let error = install(&mut backend, plan()).err().unwrap();
 
         assert_eq!(error.operation, TransitionOperation::ActivateFilter);
+        assert_original_endpoints(&backend.restored);
         assert_eq!(
             backend.events,
             [
@@ -337,6 +379,7 @@ mod tests {
         let bypassed = bypass(&mut backend, route).ok().unwrap();
 
         assert_eq!(bypassed.direct_links, 2);
+        assert_original_endpoints(&backend.direct);
         assert_eq!(backend.events, ["create", "deactivate", "destroy"]);
     }
 

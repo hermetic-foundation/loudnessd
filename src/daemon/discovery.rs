@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
-use crate::{
-    normalization::SignalDomain,
-    pipewire::graph::{DiscoveredStream, GraphState, PortDirection},
+use crate::pipewire::{
+    graph::{DiscoveredStream, GraphState},
+    routing::{LinkSpec, RoutePlanError, group_stream_routes},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ChannelReadiness {
     Pending,
-    Ready(Vec<String>),
+    Ready {
+        channels: Vec<String>,
+        // The sorted endpoint pairs for each channel, independent of link IDs.
+        topology: Vec<Vec<LinkSpec>>,
+    },
     Skipped(String),
 }
 
@@ -73,66 +77,43 @@ impl ChannelSettler {
 }
 
 pub(super) fn channel_readiness(stream: &DiscoveredStream, graph: &GraphState) -> ChannelReadiness {
-    let direction = match stream.domain {
-        SignalDomain::Playback => PortDirection::Output,
-        SignalDomain::Capture => PortDirection::Input,
-    };
-    let ports: Vec<_> = graph
-        .ports()
-        .filter(|port| port.node_id == stream.node_id && port.direction == direction)
-        .collect();
-    if ports.is_empty() {
-        return ChannelReadiness::Pending;
-    }
-    if ports.len() > 2 {
-        return ChannelReadiness::Skipped(format!(
-            "unsupported channel count {}; only mono and stereo are supported",
-            ports.len()
-        ));
-    }
-
-    let links: Vec<_> = graph.links().collect();
-    let mut channels = HashSet::new();
-    for port in ports {
-        let Some(channel) = port.channel.as_ref() else {
-            return ChannelReadiness::Skipped(format!(
-                "stream port {} has no audio channel label",
-                port.port_id
-            ));
-        };
-        if !channels.insert(channel.clone()) {
-            return ChannelReadiness::Skipped(format!(
-                "stream has duplicate audio channel {channel}"
-            ));
-        }
-        let route_count = links
-            .iter()
-            .filter(|link| match stream.domain {
-                SignalDomain::Playback => link.output_port_id == port.port_id,
-                SignalDomain::Capture => link.input_port_id == port.port_id,
-            })
-            .count();
-        match route_count {
-            0 => return ChannelReadiness::Pending,
-            1 => {}
-            count => {
+    let mut groups =
+        match group_stream_routes(stream.domain, stream.node_id, graph.ports(), graph.links()) {
+            Ok(groups) => groups,
+            Err(RoutePlanError::NoStreamPorts | RoutePlanError::MissingRoute { .. }) => {
+                return ChannelReadiness::Pending;
+            }
+            Err(RoutePlanError::MissingChannel { port_id }) => {
                 return ChannelReadiness::Skipped(format!(
-                    "stream port {} has {count} routes; exactly one is required",
-                    port.port_id
+                    "stream port {port_id} has no audio channel label"
                 ));
             }
-        }
-    }
-
-    let mut channels: Vec<_> = channels.into_iter().collect();
-    channels.sort();
-    ChannelReadiness::Ready(channels)
+            Err(error) => return ChannelReadiness::Skipped(error.to_string()),
+        };
+    groups.sort_by_key(|group| group.channel);
+    let (channels, topology) = groups
+        .into_iter()
+        .map(|group| {
+            (
+                group.channel.to_owned(),
+                group
+                    .originals
+                    .into_iter()
+                    .map(|original| original.spec)
+                    .collect(),
+            )
+        })
+        .unzip();
+    ChannelReadiness::Ready { channels, topology }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipewire::graph::{DiscoveredLink, DiscoveredPort, GraphObject, PortDirection};
+    use crate::{
+        normalization::SignalDomain,
+        pipewire::graph::{DiscoveredLink, DiscoveredPort, GraphObject, PortDirection},
+    };
 
     fn stream(domain: SignalDomain) -> DiscoveredStream {
         DiscoveredStream {
@@ -156,14 +137,14 @@ mod tests {
         })
     }
 
-    fn link(id: u32, output_port_id: u32) -> GraphObject {
-        GraphObject::Link(DiscoveredLink {
+    fn playback_link(id: u32, output_port_id: u32) -> DiscoveredLink {
+        DiscoveredLink {
             link_id: id,
             output_node_id: 10,
             output_port_id,
             input_node_id: 20,
             input_port_id: 100 + id,
-        })
+        }
     }
 
     #[test]
@@ -181,36 +162,64 @@ mod tests {
         );
     }
 
+    fn mono_playback() -> GraphState {
+        let mut graph = GraphState::default();
+        graph.insert(port(11, PortDirection::Output, Some("FL")));
+        graph.insert(GraphObject::Link(playback_link(1, 11)));
+        graph
+    }
+
+    fn assert_ready_channels(readiness: ChannelReadiness, expected: &[&str]) {
+        let ChannelReadiness::Ready { channels, .. } = readiness else {
+            panic!("expected ready channels, got {readiness:?}");
+        };
+        assert_eq!(
+            channels.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     #[test]
-    fn accepts_complete_mono_and_stereo_routes() {
-        let mut mono = GraphState::default();
-        mono.insert(port(11, PortDirection::Output, Some("FL")));
-        mono.insert(link(1, 11));
+    fn accepts_mono_and_stereo_with_asymmetric_playback_fan_out() {
+        let mut graph = mono_playback();
+        let playback = stream(SignalDomain::Playback);
+        assert_ready_channels(channel_readiness(&playback, &graph), &["FL"]);
+
+        graph.insert(port(12, PortDirection::Output, Some("FR")));
+        graph.insert(GraphObject::Link(playback_link(2, 12)));
+        graph.insert(GraphObject::Link(playback_link(3, 11)));
+        assert_ready_channels(channel_readiness(&playback, &graph), &["FL", "FR"]);
+    }
+
+    #[test]
+    fn capture_requires_exactly_one_incoming_route() {
+        let capture = stream(SignalDomain::Capture);
+        let mut graph = GraphState::default();
+        graph.insert(port(21, PortDirection::Input, Some("MONO")));
+        graph.insert(GraphObject::Link(playback_link(1, 21)));
         assert_eq!(
-            channel_readiness(&stream(SignalDomain::Playback), &mono),
-            ChannelReadiness::Ready(vec!["FL".to_owned()])
+            channel_readiness(&capture, &graph),
+            ChannelReadiness::Pending
         );
 
-        let mut stereo = mono;
-        stereo.insert(port(12, PortDirection::Output, Some("FR")));
-        stereo.insert(link(2, 12));
-        assert_eq!(
-            channel_readiness(&stream(SignalDomain::Playback), &stereo),
-            ChannelReadiness::Ready(vec!["FL".to_owned(), "FR".to_owned()])
-        );
-
-        let mut capture = GraphState::default();
-        capture.insert(port(21, PortDirection::Input, Some("MONO")));
-        capture.insert(GraphObject::Link(DiscoveredLink {
+        let input = DiscoveredLink {
             link_id: 3,
             output_node_id: 20,
             output_port_id: 120,
             input_node_id: 10,
             input_port_id: 21,
+        };
+        graph.insert(GraphObject::Link(input.clone()));
+        assert_ready_channels(channel_readiness(&capture, &graph), &["MONO"]);
+
+        graph.insert(GraphObject::Link(DiscoveredLink {
+            link_id: 4,
+            output_port_id: 121,
+            ..input
         }));
         assert_eq!(
-            channel_readiness(&stream(SignalDomain::Capture), &capture),
-            ChannelReadiness::Ready(vec!["MONO".to_owned()])
+            channel_readiness(&capture, &graph),
+            ChannelReadiness::Skipped("port 21 has more than one direct route".to_owned())
         );
     }
 
@@ -223,15 +232,14 @@ mod tests {
             ChannelReadiness::Skipped("stream port 11 has no audio channel label".to_owned())
         );
 
-        let mut ambiguous = GraphState::default();
-        ambiguous.insert(port(11, PortDirection::Output, Some("FL")));
-        ambiguous.insert(link(1, 11));
-        ambiguous.insert(link(2, 11));
+        let mut duplicate = mono_playback();
+        duplicate.insert(GraphObject::Link(DiscoveredLink {
+            link_id: 2,
+            ..playback_link(1, 11)
+        }));
         assert_eq!(
-            channel_readiness(&stream(SignalDomain::Playback), &ambiguous),
-            ChannelReadiness::Skipped(
-                "stream port 11 has 2 routes; exactly one is required".to_owned()
-            )
+            channel_readiness(&stream(SignalDomain::Playback), &duplicate),
+            ChannelReadiness::Skipped("port 11 has duplicate direct routes".to_owned())
         );
 
         let mut multichannel = GraphState::default();
@@ -247,46 +255,56 @@ mod tests {
     }
 
     #[test]
-    fn requires_a_stable_topology_before_routing() {
+    fn endpoint_changes_restart_the_settle_window() {
+        let playback = stream(SignalDomain::Playback);
+        let mut graph = mono_playback();
+        graph.insert(GraphObject::Link(playback_link(2, 11)));
+        let original = channel_readiness(&playback, &graph);
+
+        let mut reordered = GraphState::default();
+        reordered.insert(GraphObject::Link(playback_link(2, 11)));
+        reordered.insert(port(11, PortDirection::Output, Some("FL")));
+        reordered.insert(GraphObject::Link(DiscoveredLink {
+            link_id: 3,
+            ..playback_link(1, 11)
+        }));
+        assert_eq!(channel_readiness(&playback, &reordered), original);
+
+        graph.insert(GraphObject::Link(DiscoveredLink {
+            input_port_id: 150,
+            ..playback_link(2, 11)
+        }));
+        let changed = channel_readiness(&playback, &graph);
+        assert_ready_channels(changed.clone(), &["FL"]);
+        assert_ne!(changed, original);
+
         let started = Instant::now();
         let settle_for = Duration::from_millis(500);
         let mut settler = ChannelSettler::default();
-
+        for (elapsed, readiness) in [
+            (0, original),
+            (499, channel_readiness(&playback, &reordered)),
+            (500, changed.clone()),
+            (999, changed.clone()),
+        ] {
+            assert_eq!(
+                settler.observe(
+                    10,
+                    readiness,
+                    started + Duration::from_millis(elapsed),
+                    settle_for
+                ),
+                ChannelReadiness::Pending
+            );
+        }
         assert_eq!(
             settler.observe(
                 10,
-                ChannelReadiness::Ready(vec!["FL".to_owned()]),
-                started,
-                settle_for,
-            ),
-            ChannelReadiness::Pending
-        );
-        assert_eq!(
-            settler.observe(
-                10,
-                ChannelReadiness::Ready(vec!["FL".to_owned()]),
-                started + Duration::from_millis(499),
-                settle_for,
-            ),
-            ChannelReadiness::Pending
-        );
-        assert_eq!(
-            settler.observe(
-                10,
-                ChannelReadiness::Ready(vec!["FL".to_owned(), "FR".to_owned()]),
-                started + Duration::from_millis(500),
-                settle_for,
-            ),
-            ChannelReadiness::Pending
-        );
-        assert_eq!(
-            settler.observe(
-                10,
-                ChannelReadiness::Ready(vec!["FL".to_owned(), "FR".to_owned()]),
+                changed.clone(),
                 started + Duration::from_millis(1_000),
                 settle_for,
             ),
-            ChannelReadiness::Ready(vec!["FL".to_owned(), "FR".to_owned()])
+            changed
         );
     }
 
@@ -295,13 +313,9 @@ mod tests {
         let started = Instant::now();
         let settle_for = Duration::from_millis(500);
         let mut settler = ChannelSettler::default();
+        let ready = channel_readiness(&stream(SignalDomain::Playback), &mono_playback());
         assert_eq!(
-            settler.observe(
-                10,
-                ChannelReadiness::Ready(vec!["FL".to_owned()]),
-                started,
-                settle_for,
-            ),
+            settler.observe(10, ready.clone(), started, settle_for),
             ChannelReadiness::Pending
         );
         assert_eq!(
@@ -316,7 +330,7 @@ mod tests {
         assert_eq!(
             settler.observe(
                 10,
-                ChannelReadiness::Ready(vec!["FL".to_owned()]),
+                ready.clone(),
                 started + Duration::from_millis(500),
                 settle_for,
             ),
@@ -325,11 +339,11 @@ mod tests {
         assert_eq!(
             settler.observe(
                 10,
-                ChannelReadiness::Ready(vec!["FL".to_owned()]),
+                ready.clone(),
                 started + Duration::from_millis(1_000),
                 settle_for,
             ),
-            ChannelReadiness::Ready(vec!["FL".to_owned()])
+            ready
         );
     }
 
@@ -337,8 +351,9 @@ mod tests {
     fn requires_a_stable_failure_before_skipping() {
         let started = Instant::now();
         let settle_for = Duration::from_millis(500);
-        let reason = "stream port 11 has 2 routes; exactly one is required".to_owned();
+        let reason = "port 11 has duplicate direct routes".to_owned();
         let mut settler = ChannelSettler::default();
+        let ready = channel_readiness(&stream(SignalDomain::Playback), &mono_playback());
 
         assert_eq!(
             settler.observe(
@@ -350,12 +365,7 @@ mod tests {
             ChannelReadiness::Pending
         );
         assert_eq!(
-            settler.observe(
-                10,
-                ChannelReadiness::Ready(vec!["FL".to_owned()]),
-                started + Duration::from_millis(250),
-                settle_for,
-            ),
+            settler.observe(10, ready, started + Duration::from_millis(250), settle_for,),
             ChannelReadiness::Pending
         );
         assert_eq!(

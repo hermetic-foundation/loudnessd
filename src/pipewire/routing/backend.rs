@@ -21,6 +21,7 @@ pub enum PipewireRouteError {
     Remove(String),
     ConfirmCreate,
     ConfirmRemove,
+    RouteChanged,
     WrongFilter {
         expected: Option<u32>,
         requested: u32,
@@ -36,6 +37,9 @@ impl fmt::Display for PipewireRouteError {
             Self::Remove(error) => write!(formatter, "could not remove a PipeWire link: {error}"),
             Self::ConfirmCreate => formatter.write_str("timed out confirming PipeWire links"),
             Self::ConfirmRemove => formatter.write_str("timed out confirming link removal"),
+            Self::RouteChanged => {
+                formatter.write_str("original PipeWire links changed before cutover")
+            }
             Self::WrongFilter {
                 expected,
                 requested,
@@ -96,11 +100,12 @@ impl<'a> PipewireRouteBackend<'a> {
         }
     }
 
-    fn links_present(&self, specs: &[LinkSpec]) -> bool {
+    fn links_present(&self, links: &OwnedLinks, specs: &[LinkSpec]) -> bool {
         self.wait_for(|graph| {
-            specs
-                .iter()
-                .all(|spec| graph.contains_link(spec.output.port_id, spec.input.port_id))
+            links.ids().count() == specs.len()
+                && links.ids().zip(specs).all(|(id, spec)| {
+                    graph.contains_link_identity(id, spec.output.port_id, spec.input.port_id)
+                })
         })
     }
 
@@ -131,7 +136,7 @@ impl<'a> PipewireRouteBackend<'a> {
             OwnedLinks::create(self.core, specs)
         }
         .map_err(|error| PipewireRouteError::Create(error.to_string()))?;
-        if self.links_present(specs) {
+        if self.links_present(&links, specs) {
             Ok(links)
         } else {
             if linger {
@@ -148,14 +153,8 @@ impl<'a> PipewireRouteBackend<'a> {
             let graph = self.graph.borrow();
             links
                 .iter()
-                .filter(|link| {
-                    !graph.contains_link_identity(
-                        link.link_id,
-                        link.spec.output.port_id,
-                        link.spec.input.port_id,
-                    )
-                })
                 .map(|link| link.spec)
+                .filter(|spec| !graph.contains_link(spec.output.port_id, spec.input.port_id))
                 .collect()
         };
         if missing.is_empty() {
@@ -178,10 +177,27 @@ impl RouteBackend for PipewireRouteBackend<'_> {
     }
 
     fn create_direct_links(&mut self, specs: &[LinkSpec]) -> Result<Self::LinkSet, Self::Error> {
-        self.create_confirmed_with(specs, true)
+        let missing: Vec<_> = {
+            let graph = self.graph.borrow();
+            specs
+                .iter()
+                .copied()
+                .filter(|spec| !graph.contains_link(spec.output.port_id, spec.input.port_id))
+                .collect()
+        };
+        self.create_confirmed_with(&missing, true)
     }
 
     fn remove_originals(&mut self, links: &[OriginalLink]) -> Result<(), Self::Error> {
+        if !links.iter().all(|link| {
+            self.graph.borrow().contains_link_identity(
+                link.link_id,
+                link.spec.output.port_id,
+                link.spec.input.port_id,
+            )
+        }) {
+            return Err(PipewireRouteError::RouteChanged);
+        }
         for link in links {
             if let Err(error) = self.registry.destroy_global(link.link_id).into_result() {
                 let removal = PipewireRouteError::Remove(error.to_string());
@@ -199,7 +215,7 @@ impl RouteBackend for PipewireRouteBackend<'_> {
 
     fn restore_originals(&mut self, specs: &[LinkSpec]) -> Result<(), Self::Error> {
         let restored = self
-            .create_confirmed_with(specs, true)
+            .create_direct_links(specs)
             .map_err(|error| PipewireRouteError::Restore(error.to_string()))?;
         self.retained_direct_links.push(restored);
         Ok(())
@@ -218,8 +234,11 @@ impl RouteBackend for PipewireRouteBackend<'_> {
     }
 
     fn destroy_links(&mut self, links: Self::LinkSet) {
-        // Replacement links are client-owned proxies; dropping them removes the globals.
-        links.destroy();
+        if links.is_lingering() {
+            links.destroy_globals(self.registry);
+        } else {
+            links.destroy();
+        }
     }
 }
 

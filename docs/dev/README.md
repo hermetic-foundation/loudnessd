@@ -199,6 +199,52 @@ journals whose endpoints disappeared are discarded without linking.
 
 ## Validation
 
+### Inspector smoke test
+
+Run the release inspector in a pseudo-terminal against a private PipeWire
+server:
+
+```sh
+dbus-run-session -- python3 tests/live/inspect-read-only.py ./target/release/loudnessd
+```
+
+Use the candidate package's `bin/loudnessd` to test the packaged command.
+To check compatibility with a different daemon build, pass its executable as
+the second argument. Use an optimized daemon for the live graph fixture.
+The test needs Python with `pyte`, plus PipeWire tools and WirePlumber on
+`PATH`. The private graph
+contains two managed playback streams, one bypassed playback stream, and a
+capture stream, all synthetic. The test checks
+that the inspector displays these routes with and without the daemon, restores
+the terminal on exit, and leaves the graph links and volume controls unchanged.
+It does not connect to desktop audio.
+
+### Inspector performance
+
+Run the paired benchmark with an optimized binary and Python with `pyte`:
+
+```sh
+python3 tests/live/inspect-benchmark.py ./target/release/loudnessd > results.json
+```
+
+The benchmark uses private PipeWire and D-Bus sessions. It alternates
+inspector-on and inspector-off intervals for 4 and 20 synthetic playback
+streams. The report separates command-to-visible latency from the time
+between receiving the updated status and rendering it.
+It includes startup latency,
+CPU use, sampled memory, PipeWire error counters, synthetic capture
+continuity, and graph and volume comparisons. A nonzero exit reports a trial
+failure in the JSON rather than omitting it.
+
+Check host load and off-interval errors before comparing the two conditions.
+Errors between measurement windows are listed separately. Use
+`--quantum 2048` to test a larger buffer on the private graph; the default
+is 1024 frames at 48 kHz.
+Use the same release binary, PipeWire version, and trial settings on both
+sides of a code comparison. The capture check detects throughput gaps and
+whole zero blocks, not every possible audio fault. Short-lived child
+processes can finish between memory samples.
+
 Pure tests cover loudness windows, controller convergence, channel-independent
 policy, gain continuity, peak limiting, route planning, transaction rollback,
 runtime overlays, deterministic export, and socket ownership. Ignored live

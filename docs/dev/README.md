@@ -167,10 +167,24 @@ daemon-owned replacement links and nodes. Lingering is intentional for restored
 direct routes: otherwise a clean daemon disconnect would silence the stream.
 
 Registry objects for one stream can arrive across several main-loop iterations.
-Discovery therefore requires the same complete channel layout to remain stable
-for 500 ms before creating a filter. A missing port or link resets that window;
-a changed channel set starts it again. This prevents a partially announced
+Discovery therefore requires the same complete channel layout and direct
+endpoints to remain stable for 500 ms before creating a filter. A missing port
+or link resets that window. This prevents a partially announced
 stereo or multichannel stream from being routed as if it were complete mono.
+
+For playback with several destinations, each channel has one link from the
+application to the filter and one link from the filter to each destination.
+On a route change, the daemon restores the surviving direct paths before
+retiring the old filter, then plans a replacement from the live graph.
+It does not recreate a detached leaf when the channel's shared link and
+another leaf are still present. If all replacements are missing and no
+new direct route supersedes them, it attempts to repair the original paths
+whose endpoints survive. Capture still requires one upstream route per channel.
+
+Venmic's capture and playback helper nodes stay direct. For a recognized
+share path, the daemon checks every linked channel and contributor before
+suppressing final capture processing. An explicit positive capture policy
+for the receiving application overrides that suppression.
 
 `loudnessd msg disable` performs the same ordered bypass and teardown while
 leaving the daemon available for inspection and later re-enablement. Processing
@@ -194,10 +208,26 @@ endpoints in a mode-`0600` runtime journal. A restarted daemon validates that
 the recorded ports still exist, restores missing direct links, and only then
 resumes discovery and normalization. PipeWire service restarts propagate to
 the NixOS user unit, preventing object IDs from being reused across a server
-restart. A successfully recovered or already-direct route clears its journal;
-journals whose endpoints disappeared are discarded without linking.
+restart. On restart, missing endpoints are discarded per link; another
+branch can still be restored. Already-direct and confirmed restored links
+clear their recovery entries. Failed restorations remain in the journal.
 
 ## Validation
+
+### Playback fan-out
+
+Run with an optimized daemon, Python, D-Bus, PipeWire command-line tools,
+and WirePlumber:
+
+```sh
+dbus-run-session -- python3 tests/live/playback-fanout.py ./target/release/loudnessd --with-share
+```
+
+This disposable graph checks one filter feeding two sinks, disable and
+shutdown restoration, live branch additions and removals, and crash recovery
+when one endpoint is gone. The share case checks an actual PipeWire loopback
+and virtual source, explicit capture opt-in, and a mix with an unnormalized
+contributor.
 
 ### Inspector smoke test
 

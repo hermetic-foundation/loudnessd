@@ -206,6 +206,21 @@ next service start restores missing direct links before normalization resumes.
 The journal is removed after a clean bypass. It contains PipeWire object IDs,
 not audio or application data.
 
+## Playback to multiple destinations
+
+When a mono or stereo playback stream feeds several destinations, loudnessd
+normalizes it once before the split. A local audio device and a screen-share
+destination can both receive the same normalized signal. Loudnessd does not
+insert a filter into capture streams with multiple sources on one channel.
+
+Venmic loopback nodes carry screen-share audio. Loudnessd leaves those nodes
+direct and skips the final capture filter if every contributor to that share
+has already passed through an active playback filter. A mixed or unrecognized
+feed keeps its normal capture policy. To normalize the final share capture
+separately, set `capture = true` for the receiving application, or use
+`loudnessd msg set APPLICATION capture on` with the application identity
+reported by `loudnessd msg status`.
+
 ## Runtime control
 
 The service exposes a private per-user socket under `$XDG_RUNTIME_DIR`. Inspect

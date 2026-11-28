@@ -99,3 +99,30 @@ WirePlumber, and Python available:
 nix develop --max-jobs 1 --cores 2 --command env CARGO_BUILD_JOBS=2 taskset -c 0,1 cargo build --offline
 nix develop --max-jobs 1 --cores 2 --command nix shell --max-jobs 1 --cores 2 nixpkgs#python3 --command env CARGO_BUILD_JOBS=2 taskset -c 0,1 python3 tests/live/post-volume.py target/debug/loudnessd
 ```
+## Investigating a call-volume dip
+
+From the repository root run `bash tests/live/call-dip.sh equibop 90` during
+a call, preferably before speaking and while incoming audio is steady. Note
+the wall-clock time of the audible dip. The probe exits after roughly 90 seconds;
+it never opens a microphone, records audio, or changes controls. It prints a
+private temporary NDJSON file path; remove that file after analysis. Read
+the per-stream timeline with
+`jq -nr -f tests/live/call-dip-timeline.jq /path/to/log.ndjson`.
+
+To compare call audio with a game, run
+`bash tests/live/call-dip.sh equibop 90 --compare-playback` while both are
+audible. This adds playback streams, including those without daemon meters,
+but still limits capture to Equibop. A stream absent from daemon status has
+no LUFS reading here; inspect its links and volume controls in the log.
+
+Compare the same node and object serial across samples. Inspect capture and
+playback separately: if playback source LUFS falls first with stable applied
+gain, the signal entering the normalizer changed. If source stays steady,
+check playback gain, limiter reduction and reference LUFS (including the
+preceding history). If normalized output is stable, check user volume, mute,
+sink controls and route changes. Microphone activity coinciding with a dip is
+not by itself evidence of shared gain. Missing streams, stale meter sequences
+and a run started after the event cannot establish its cause. Status and graph
+are sequential snapshots and may disagree briefly during stream replacement.
+
+Test the probe without touching desktop audio: `bash tests/live/test-call-dip.sh`.
